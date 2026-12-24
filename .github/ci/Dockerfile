@@ -86,21 +86,25 @@ RUN mkdir /sub && ls /inputs | awk '!/~/ || NR % 16 == 0' | (cd /inputs && xargs
 # `rw` on the go-run mounts: BuildKit keys a read-only mount by a hash of its whole content, a rw
 # mount by go-run's own cache key (the writes are thrown away after the RUN).
 FROM src AS parity
+# One build, then the four passes at once, each with its own output dir; the diffs run one by one.
 # The floors keep the diff from passing on an empty tree: most outputs have a line per operation.
 RUN --mount=type=cache,id=isyntax-cargo-registry,target=/usr/local/cargo/registry --mount=type=cache,id=isyntax-target,target=/src/target \
     --mount=type=bind,from=go-run,source=/inputs,target=/inputs,rw \
     --mount=type=bind,from=go-run,source=/go-out,target=/go-out,rw \
     --mount=type=bind,from=go-run,source=/sub,target=/sub,rw \
     --mount=type=bind,from=go-run,source=/go-sub,target=/go-sub,rw \
-    cargo run --locked --release --example oracle -- /inputs /rust-out \
+    cargo build --locked --release --example oracle \
+    && { o=target/release/examples/oracle; \
+         $o /inputs /rust-out & a=$!; \
+         ISYNTAX_ORACLE_THREADS=1 $o /inputs /rust-out-1t & b=$!; \
+         ISYNTAX_SIMD=scalar $o /sub /rust-out-scalar & c=$!; \
+         ISYNTAX_SIMD=avx2 $o /sub /rust-out-avx2 & d=$!; \
+         wait $a && wait $b && wait $c && wait $d; } \
     && echo "$(ls /inputs | wc -l) inputs, $(ls /go-out | wc -l) outputs, $(cat /go-out/* | grep -c ' ok ') ok lines" \
     && [ "$(ls /go-out | wc -l)" -ge 500 ] && [ "$(cat /go-out/* | grep -c ' ok ')" -ge 3000 ] \
     && { diff -r /go-out /rust-out >/tmp/diff.txt || { head -80 /tmp/diff.txt; wc -l /tmp/diff.txt; exit 1; }; } \
-    && ISYNTAX_ORACLE_THREADS=1 cargo run --locked --release --example oracle -- /inputs /rust-out-1t \
     && { diff -r /go-out /rust-out-1t >/tmp/diff.txt || { head -80 /tmp/diff.txt; wc -l /tmp/diff.txt; exit 1; }; } \
-    && ISYNTAX_SIMD=scalar cargo run --locked --release --example oracle -- /sub /rust-out-scalar \
     && { diff -r /go-sub /rust-out-scalar >/tmp/diff.txt || { head -80 /tmp/diff.txt; wc -l /tmp/diff.txt; exit 1; }; } \
-    && ISYNTAX_SIMD=avx2 cargo run --locked --release --example oracle -- /sub /rust-out-avx2 \
     && { diff -r /go-sub /rust-out-avx2 >/tmp/diff.txt || { head -80 /tmp/diff.txt; wc -l /tmp/diff.txt; exit 1; }; } \
     && rm -rf /rust-out /rust-out-1t /rust-out-scalar /rust-out-avx2
 
@@ -110,11 +114,12 @@ FROM src AS parity-arm64
 RUN --mount=type=cache,id=isyntax-cargo-registry,target=/usr/local/cargo/registry --mount=type=cache,id=isyntax-target,target=/src/target \
     --mount=type=bind,from=go-run,source=/sub,target=/sub,rw \
     --mount=type=bind,from=go-run,source=/go-sub,target=/go-sub,rw \
-    cargo run --locked --release --example oracle -- /sub /arm-out \
+    cargo build --locked --release --example oracle \
+    && target/release/examples/oracle /sub /arm-out \
     && echo "$(ls /sub | wc -l) inputs, $(ls /go-sub | wc -l) outputs, $(cat /go-sub/* | grep -c ' ok ') ok lines" \
     && [ "$(ls /go-sub | wc -l)" -ge 100 ] && [ "$(cat /go-sub/* | grep -c ' ok ')" -ge 1000 ] \
     && { diff -r /go-sub /arm-out >/tmp/diff.txt || { head -80 /tmp/diff.txt; wc -l /tmp/diff.txt; exit 1; }; } \
-    && ISYNTAX_SIMD=scalar cargo run --locked --release --example oracle -- /sub /arm-out-scalar \
+    && ISYNTAX_SIMD=scalar target/release/examples/oracle /sub /arm-out-scalar \
     && { diff -r /go-sub /arm-out-scalar >/tmp/diff.txt || { head -80 /tmp/diff.txt; wc -l /tmp/diff.txt; exit 1; }; } \
     && rm -rf /arm-out /arm-out-scalar
 
@@ -159,51 +164,6 @@ RUN --mount=type=cache,id=isyntax-cargo-registry,target=/usr/local/cargo/registr
     find src examples -name '*.rs' -exec touch -d '2100-01-01' {} + \
     && RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+false-deps-tzcnt,+false-deps-bls" cargo build --locked --release --target x86_64-unknown-linux-gnu --example bench \
     && cp target/x86_64-unknown-linux-gnu/release/examples/bench /usr/local/bin/bench-v4
-
-# PGO and BOLT (pgo.yml, dispatch only; docs/performance.md): cargo-pgo builds the bench example
-# instrumented, trains it on the fixtures, rebuilds it with the profile, and, when BOLT is
-# installed, once more through BOLT. The tools are installed before `COPY . .`, so a new commit
-# does not install them again. BOLT comes from apt.llvm.org (bookworm has none of its own); if the
-# repository or the package is missing the image still builds and the job reports PGO only.
-FROM toolchain AS pgo-tools
-RUN (rustup component add llvm-tools || rustup component add llvm-tools-preview) \
-    && cargo install cargo-pgo --locked
-RUN apt-get update && apt-get install -y --no-install-recommends wget gnupg \
-    && { wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg \
-         && echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-19 main" > /etc/apt/sources.list.d/llvm.list \
-         && apt-get update && apt-get install -y --no-install-recommends bolt-19 libbolt-19-dev \
-         && ln -s /usr/lib/llvm-19/bin/llvm-bolt /usr/local/bin/llvm-bolt \
-         && ln -s /usr/lib/llvm-19/bin/merge-fdata /usr/local/bin/merge-fdata \
-         && ln -s "$(find /usr/lib/llvm-19 -name libbolt_rt_instr.a | head -n 1)" /usr/local/lib/libbolt_rt_instr.a \
-         && test -s /usr/local/lib/libbolt_rt_instr.a; } \
-    || echo "BOLT is not available: the PGO job reports PGO only"; \
-    rm -rf /var/lib/apt/lists/*
-
-# bench (default build), bench-pgo and, when BOLT worked, bench-bolt (PGO then BOLT), all in
-# /usr/local/bin with the Go oracle; tests/parity/pgo.sh times them. There is no tests/data: the
-# fixtures are the Go oracle's (`oracle -genbench`), and the training runs are `bench <fixtures> 5 1`
-# (one thread) and `bench <fixtures> 5` (default threads). The profiles of an earlier run stay in the
-# cache mount, so they are deleted first.
-FROM pgo-tools AS pgo
-COPY . .
-COPY --from=go-oracle /out/oracle /usr/local/bin/oracle
-RUN --mount=type=cache,id=isyntax-cargo-registry,target=/usr/local/cargo/registry --mount=type=cache,id=isyntax-target-pgo,target=/src/target \
-    find src examples -name '*.rs' -exec touch -d '2100-01-01' {} + && touch -d '2100-01-01' Cargo.toml \
-    && rm -rf target/pgo-profiles target/bolt-profiles && find target -name 'bench-bolt-*' -delete \
-    && oracle -genbench /tmp/fixtures \
-    && host=$(rustc -vV | sed -n 's/^host: //p') && bin=target/$host/release/examples/bench \
-    && cargo build --locked --release --example bench && cp target/release/examples/bench /usr/local/bin/bench \
-    && cargo pgo build -- --locked --example bench \
-    && cargo pgo run -- --locked --example bench -- /tmp/fixtures 5 1 \
-    && cargo pgo run -- --locked --example bench -- /tmp/fixtures 5 \
-    && cargo pgo optimize build -- --locked --example bench && cp $bin /usr/local/bin/bench-pgo \
-    && if command -v llvm-bolt >/dev/null && command -v merge-fdata >/dev/null; then \
-         { cargo pgo bolt build --with-pgo -- --locked --example bench \
-           && "$(dirname $bin)/bench-bolt-instrumented" /tmp/fixtures 5 1 >/dev/null \
-           && cargo pgo bolt optimize --with-pgo -- --locked --example bench \
-           && cp "$(find target -type f -name 'bench-bolt-optimized' | head -n 1)" /usr/local/bin/bench-bolt; } \
-         || echo "BOLT failed: the job reports PGO only"; \
-       else echo "no BOLT: the job reports PGO only"; fi
 
 # Quality gate (quality.yml). The OpenSlide set has no iSyntax file, so the real files are the parity
 # corpus: the six bench fixtures and the 24 largest inputs of `oracle -gen` that are not mutants
