@@ -1,0 +1,45 @@
+# Cache warm-up: /ci runs (pr.yml) read the BuildKit layer caches and only the default branch writes
+# them. Builds the dependency stages of .github/ci/Dockerfile; no tests run here.
+name: cache
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, Cargo.lock, .github/ci/Dockerfile, 'tests/parity/go/**', .github/workflows/cache.yml]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  warm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scope: test, target: toolchain, runner: ubuntu-24.04 }
+          - { scope: arm64, target: toolchain, runner: ubuntu-24.04-arm }
+          - { scope: parity, target: warm-parity, runner: ubuntu-24.04 }
+          - { scope: parity-arm64, target: warm-parity, runner: ubuntu-24.04-arm }
+          - { scope: quality, target: warm-quality, runner: ubuntu-24.04 }
+          - { scope: bench, target: warm-bench, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: cache-${{ matrix.scope }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: ${{ matrix.target }}
+          push: false
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=isyntax-rs-${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=isyntax-rs-${{ matrix.scope }}

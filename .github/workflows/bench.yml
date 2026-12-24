@@ -1,7 +1,6 @@
 name: bench
 on:
   workflow_dispatch: {}
-  push: { branches: [main] }
   workflow_call:
     inputs:
       ref: { description: PR head to check out (set by pr.yml), type: string, required: true }

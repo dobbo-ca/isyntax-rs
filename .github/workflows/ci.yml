@@ -1,8 +1,6 @@
 name: ci
 # workflow_call: the /ci comment run (pr.yml). It reads the caches and never writes them.
 on:
-  pull_request: {}
-  push: { branches: [main] }
   workflow_dispatch: {}
   workflow_call:
     inputs:
@@ -15,9 +13,8 @@ concurrency:
 jobs:
   # The checks run inside .github/ci/Dockerfile under BuildKit; the layers are saved to the Actions
   # cache (one scope per job). The arm64 jobs run natively on ubuntu-24.04-arm.
-  # A PR needs only `test`; arm64, parity and parity-arm64 run on /ci, main and workflow_dispatch.
-  # avx512-sde (no Docker) runs on every event.
-  # A crate is done only when they are green on main.
+  # Every job runs on /ci and on workflow_dispatch; cache.yml warms the caches on main.
+  # A crate is done only when they are green.
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -38,9 +35,8 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=isyntax-rs-test
-          # Only main and dispatch runs export: a PR's cache is scoped to its ref, so no other PR
-          # could read it, and the export takes about two minutes.
-          cache-to: ${{ !inputs.ref && github.event_name != 'pull_request' && 'type=gha,mode=max,scope=isyntax-rs-test' || '' }}
+          # Only dispatch runs export (and cache.yml on main): /ci runs PR code.
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isyntax-rs-test' || '' }}
 
   # The AVX-512 kernels under Intel SDE, which emulates a Sapphire Rapids CPU (-spr): a hosted
   # runner can lack AVX-512, and then `test` runs only the AVX2 kernels. The unit tests hold the
@@ -85,7 +81,6 @@ jobs:
           grep -q 'ISYNTAX_SIMD=avx512, but' "$log"
 
   arm64:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -108,7 +103,6 @@ jobs:
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isyntax-rs-arm64' || '' }}
 
   parity:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -132,7 +126,6 @@ jobs:
 
   # The oracle example on native aarch64, run on a subset of the parity inputs and diffed with Go.
   parity-arm64:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
