@@ -66,13 +66,12 @@ The bench (`examples/bench.rs`) uses one `Decoder` per fixture; its fault column
 ## PGO and BOLT
 
 Profile-guided optimisation and BOLT apply to the final binary, so the consumer does them (the
-worker that links this crate); the library does not change. `pgo.yml` (dispatch only) measures how
-much they gain on the bench example: it builds the example with `cargo-pgo`, trains it on the
-fixtures of `oracle -genbench` (`bench <fixtures> 5 1`, then `bench <fixtures> 5`), then times the
-default, the PGO and the PGO plus BOLT binaries with `tests/parity/bench.sh` and prints the table in
-the job summary. BOLT is optional there: if the package is not available the job reports PGO only.
+worker that links this crate); the library does not change. A one-off measurement showed how
+much they gain on the bench example: it built the example with `cargo-pgo`, trained it on the
+fixtures of `oracle -genbench` (`bench <fixtures> 5 1`, then `bench <fixtures> 5`), then timed the
+default, the PGO and the PGO plus BOLT binaries with `tests/parity/bench.sh`.
 
-`pgo.yml` on an AMD Ryzen 7 9800X3D (BOLT was available), Rust ms per decode
+On an AMD Ryzen 7 9800X3D (BOLT was available), Rust ms per decode
 of level 0, the sum over the six fixtures and the fixtures that moved most, change against the
 default build:
 

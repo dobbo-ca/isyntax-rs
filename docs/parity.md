@@ -2,7 +2,7 @@
 
 Status: parity with Go (`tests/parity/`, CI jobs `parity`, `parity-arm64`) is ported and running; the part table is in [status.md](status.md).
 
-Everything lives in `tests/parity/`. `tests/parity/go/upstream/` is the non-test source of dobbo-ca/isyntax-go (with `go.mod` and
+Everything lives in `tests/parity/`. `tests/parity/go/upstream/` is the non-test source of dobbo-ca/isyntax-go, without `cmd/` (with `go.mod` and
 `LICENSE`; the repo has no NOTICE). `tests/parity/go/oracle/` is a Go program that writes the inputs and decodes
 them; `examples/oracle.rs` decodes the same inputs with this crate; the CI job `parity` (and
 `parity-arm64`, the Rust side built and run natively on aarch64) runs both and does `diff -r` on
