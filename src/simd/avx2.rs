@@ -37,6 +37,13 @@ mod mem {
         unsafe { _mm256_storeu_si256(s.as_mut_ptr().cast(), v) }
     }
 
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn ld_bytes(s: &[u8; 32]) -> __m256i {
+        // SAFETY: `s` is 32 bytes, which the array type proves; `loadu` needs no alignment.
+        unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
+    }
+
     /// Stores `a` then `b`.
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -78,7 +85,8 @@ mod mem {
     }
 }
 
-use mem::{ld, st, st_bytes, st2, st3};
+use super::put;
+use mem::{ld, ld_bytes, st, st_bytes, st2, st3};
 
 /// `floor((a + b) / 2)` per lane.
 #[inline]
@@ -272,4 +280,152 @@ pub(super) fn trunc_row(row: &mut [i16], mask: i16, o: i16) -> usize {
         st(r, _mm256_sign_epi16(_mm256_add_epi16(a, add), v));
     }
     n * LANES
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn swap<const S: i32>(a: &mut __m256i, b: &mut __m256i, m: __m256i) {
+    // Swaps the bits of `a` at `m << S` with the bits of `b` at `m`, per byte: `m` leaves the top
+    // `S` bits of each byte clear, so the 16-bit shifts carry nothing into a kept bit.
+    let t = _mm256_and_si256(_mm256_xor_si256(_mm256_srli_epi16::<S>(*a), *b), m);
+    *b = _mm256_xor_si256(*b, t);
+    *a = _mm256_xor_si256(*a, _mm256_slli_epi16::<S>(t));
+}
+
+/// Eight planes' bytes at 32 positions to coefficient bytes: bit `k` of byte `j` of result `i` is
+/// bit `i` of plane `k`'s byte `j`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transpose(planes: [__m256i; 8]) -> [__m256i; 8] {
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = planes;
+    let m = _mm256_set1_epi8(0x55);
+    swap::<1>(&mut a, &mut b, m);
+    swap::<1>(&mut c, &mut d, m);
+    swap::<1>(&mut e, &mut f, m);
+    swap::<1>(&mut g, &mut h, m);
+    let m = _mm256_set1_epi8(0x33);
+    swap::<2>(&mut a, &mut c, m);
+    swap::<2>(&mut b, &mut d, m);
+    swap::<2>(&mut e, &mut g, m);
+    swap::<2>(&mut f, &mut h, m);
+    let m = _mm256_set1_epi8(0x0f);
+    swap::<4>(&mut a, &mut e, m);
+    swap::<4>(&mut b, &mut f, m);
+    swap::<4>(&mut c, &mut g, m);
+    swap::<4>(&mut d, &mut h, m);
+    [a, b, c, d, e, f, g, h]
+}
+
+/// Lanes with bit 15 set become `-(v & 0x7fff)`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn sign(v: __m256i) -> __m256i {
+    let s = _mm256_srai_epi16::<15>(v);
+    let mag = _mm256_and_si256(v, _mm256_set1_epi16(0x7fff));
+    _mm256_sub_epi16(_mm256_xor_si256(mag, s), s)
+}
+
+/// The Hulsken `unpack` for whole blocks of 32 positions, as `avx512::unpack` but without GFNI:
+/// returns the positions of the blocks done.
+#[target_feature(enable = "avx2")]
+pub(super) fn unpack(
+    d: &mut [i16],
+    bw: usize,
+    blk: &[i32],
+    p: &[&[u8]; 16],
+    lo: bool,
+    hi: bool,
+) -> usize {
+    let c: [&[[u8; 32]]; 16] = (*p).map(|s| s.as_chunks::<32>().0);
+    let blocks = c.iter().map(|s| s.len()).min().unwrap_or(0);
+    let zero = _mm256_setzero_si256();
+    for b in 0..blocks {
+        let mut r = [zero; 16];
+        let mut any = zero;
+        for (r, s) in r.iter_mut().zip(&c) {
+            let Some(x) = s.get(b) else {
+                return 32 * b;
+            };
+            *r = ld_bytes(x);
+            any = _mm256_or_si256(any, *r);
+        }
+        // Bit j: position j has a nonzero plane byte.
+        let mut nz = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(any, zero)) as u32);
+        if nz == 0 {
+            continue;
+        }
+        let [
+            l0,
+            l1,
+            l2,
+            l3,
+            l4,
+            l5,
+            l6,
+            l7,
+            h0,
+            h1,
+            h2,
+            h3,
+            h4,
+            h5,
+            h6,
+            h7,
+        ] = r;
+        let tl = if lo {
+            transpose([l0, l1, l2, l3, l4, l5, l6, l7])
+        } else {
+            [zero; 8]
+        };
+        let th = if hi {
+            transpose([h0, h1, h2, h3, h4, h5, h6, h7])
+        } else {
+            [zero; 8]
+        };
+        // `rows[g]`: 32 positions of 4 coefficients, `4 g` to `4 g + 3`.
+        let mut rows = [[[0i16; LANES]; 8]; 2];
+        for ((row, l), h) in rows
+            .iter_mut()
+            .zip(tl.as_chunks::<4>().0)
+            .zip(th.as_chunks::<4>().0)
+        {
+            // Per 128-bit lane (16 positions), bytes then words: each position's four bytes.
+            let quad = |v: &[__m256i; 4]| {
+                let (a0, a1) = (
+                    _mm256_unpacklo_epi8(v[0], v[1]),
+                    _mm256_unpackhi_epi8(v[0], v[1]),
+                );
+                let (b0, b1) = (
+                    _mm256_unpacklo_epi8(v[2], v[3]),
+                    _mm256_unpackhi_epi8(v[2], v[3]),
+                );
+                [
+                    _mm256_unpacklo_epi16(a0, b0),
+                    _mm256_unpackhi_epi16(a0, b0),
+                    _mm256_unpacklo_epi16(a1, b1),
+                    _mm256_unpackhi_epi16(a1, b1),
+                ]
+            };
+            for (k, (l, h)) in quad(l).into_iter().zip(quad(h)).enumerate() {
+                // Positions 4k, 4k+1 | 16+4k, 16+4k+1, and the two after each.
+                let x = sign(_mm256_unpacklo_epi8(l, h));
+                let y = sign(_mm256_unpackhi_epi8(l, h));
+                st(&mut row[k], _mm256_permute2x128_si256::<0x20>(x, y));
+                st(&mut row[k + 4], _mm256_permute2x128_si256::<0x31>(x, y));
+            }
+        }
+        let [r0, r1] = &rows;
+        let (r0, r1) = (
+            r0.as_flattened().as_chunks::<4>().0,
+            r1.as_flattened().as_chunks::<4>().0,
+        );
+        while nz != 0 {
+            let j = nz.trailing_zeros() as usize;
+            nz &= nz - 1;
+            if put(d, bw, blk, 32 * b + j, &r0[j], &r1[j]).is_none() {
+                return 32 * b;
+            }
+        }
+    }
+    32 * blocks
 }

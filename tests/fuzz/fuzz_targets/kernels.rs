@@ -16,7 +16,7 @@ fn check() {
         eprintln!("SIMD tiers fuzzed against scalar: {}", names.join(" "));
         #[cfg(target_arch = "x86_64")]
         eprintln!(
-            "gfni: {} (without it the hulsken_unpack case fuzzes scalar against scalar)",
+            "gfni: {} (without it the hulsken_unpack case does not reach the AVX-512 kernel)",
             is_x86_feature_detected!("gfni")
         );
     });

@@ -61,9 +61,25 @@ mod mem {
         // requirement.
         unsafe { vst4_u8(s.as_mut_ptr(), v) }
     }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn ld_bytes(s: &[u8; 16]) -> uint8x16_t {
+        // SAFETY: `s` is 16 bytes, which the array type proves; vld1q has no alignment requirement.
+        unsafe { vld1q_u8(s.as_ptr()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn st4_i16(s: &mut [i16; 4 * LANES], v: int16x8x4_t) {
+        // SAFETY: `s` is 32 int16, which the array type proves and vst4q writes; no alignment
+        // requirement.
+        unsafe { vst4q_s16(s.as_mut_ptr(), v) }
+    }
 }
 
-use mem::{ld, st, st2, st3, st4};
+use super::put;
+use mem::{ld, ld_bytes, st, st2, st3, st4, st4_i16};
 
 /// `(l - ((h0 + h1 + 2) >> 2))` per lane, from the halving add `t = (h0 + h1) >> 1`.
 #[inline]
@@ -218,4 +234,147 @@ pub(super) fn trunc_row(row: &mut [i16], mask: i16, o: i16) -> usize {
         st(r, vbslq_s16(vcltzq_s16(v), vnegq_s16(a), a));
     }
     n * LANES
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn swap<const S: i32>(a: &mut uint8x16_t, b: &mut uint8x16_t, m: uint8x16_t) {
+    // Swaps the bits of `a` at `m << S` with the bits of `b` at `m`, per byte.
+    let x = *a;
+    *a = vbslq_u8(m, x, vshlq_n_u8::<S>(*b));
+    *b = vbslq_u8(m, vshrq_n_u8::<S>(x), *b);
+}
+
+/// See `avx2::transpose`, 16 positions.
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose(planes: [uint8x16_t; 8]) -> [uint8x16_t; 8] {
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = planes;
+    let m = vdupq_n_u8(0x55);
+    swap::<1>(&mut a, &mut b, m);
+    swap::<1>(&mut c, &mut d, m);
+    swap::<1>(&mut e, &mut f, m);
+    swap::<1>(&mut g, &mut h, m);
+    let m = vdupq_n_u8(0x33);
+    swap::<2>(&mut a, &mut c, m);
+    swap::<2>(&mut b, &mut d, m);
+    swap::<2>(&mut e, &mut g, m);
+    swap::<2>(&mut f, &mut h, m);
+    let m = vdupq_n_u8(0x0f);
+    swap::<4>(&mut a, &mut e, m);
+    swap::<4>(&mut b, &mut f, m);
+    swap::<4>(&mut c, &mut g, m);
+    swap::<4>(&mut d, &mut h, m);
+    [a, b, c, d, e, f, g, h]
+}
+
+/// Lanes with bit 15 set become `-(v & 0x7fff)`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn sign(v: uint8x16_t) -> int16x8_t {
+    let v = vreinterpretq_s16_u8(v);
+    let s = vshrq_n_s16::<15>(v);
+    let mag = vandq_s16(v, vdupq_n_s16(0x7fff));
+    vsubq_s16(veorq_s16(mag, s), s)
+}
+
+/// See `avx2::unpack`, whole blocks of 16 positions.
+#[target_feature(enable = "neon")]
+pub(super) fn unpack(
+    d: &mut [i16],
+    bw: usize,
+    blk: &[i32],
+    p: &[&[u8]; 16],
+    lo: bool,
+    hi: bool,
+) -> usize {
+    let c: [&[[u8; 16]]; 16] = (*p).map(|s| s.as_chunks::<16>().0);
+    let blocks = c.iter().map(|s| s.len()).min().unwrap_or(0);
+    let zero = vdupq_n_u8(0);
+    for b in 0..blocks {
+        let mut r = [zero; 16];
+        let mut any = zero;
+        for (r, s) in r.iter_mut().zip(&c) {
+            let Some(x) = s.get(b) else {
+                return 16 * b;
+            };
+            *r = ld_bytes(x);
+            any = vorrq_u8(any, *r);
+        }
+        // Byte j: nonzero if position j has a nonzero plane byte.
+        let any = vreinterpretq_u64_u8(any);
+        let any = [vgetq_lane_u64::<0>(any), vgetq_lane_u64::<1>(any)];
+        if any == [0, 0] {
+            continue;
+        }
+        let [
+            l0,
+            l1,
+            l2,
+            l3,
+            l4,
+            l5,
+            l6,
+            l7,
+            h0,
+            h1,
+            h2,
+            h3,
+            h4,
+            h5,
+            h6,
+            h7,
+        ] = r;
+        let tl = if lo {
+            transpose([l0, l1, l2, l3, l4, l5, l6, l7])
+        } else {
+            [zero; 8]
+        };
+        let th = if hi {
+            transpose([h0, h1, h2, h3, h4, h5, h6, h7])
+        } else {
+            [zero; 8]
+        };
+        // `rows[g]`: 16 positions of 4 coefficients, `4 g` to `4 g + 3`.
+        let mut rows = [[[0i16; 4 * LANES]; 2]; 2];
+        for ((row, l), h) in rows
+            .iter_mut()
+            .zip(tl.as_chunks::<4>().0)
+            .zip(th.as_chunks::<4>().0)
+        {
+            let [first, second] = row;
+            st4_i16(
+                first,
+                int16x8x4_t(
+                    sign(vzip1q_u8(l[0], h[0])),
+                    sign(vzip1q_u8(l[1], h[1])),
+                    sign(vzip1q_u8(l[2], h[2])),
+                    sign(vzip1q_u8(l[3], h[3])),
+                ),
+            );
+            st4_i16(
+                second,
+                int16x8x4_t(
+                    sign(vzip2q_u8(l[0], h[0])),
+                    sign(vzip2q_u8(l[1], h[1])),
+                    sign(vzip2q_u8(l[2], h[2])),
+                    sign(vzip2q_u8(l[3], h[3])),
+                ),
+            );
+        }
+        let [r0, r1] = &rows;
+        let (r0, r1) = (
+            r0.as_flattened().as_chunks::<4>().0,
+            r1.as_flattened().as_chunks::<4>().0,
+        );
+        for (j, (&c0, &c1)) in r0.iter().zip(r1).enumerate() {
+            if (any[j / 8] >> (8 * (j % 8))) as u8 == 0 {
+                continue;
+            }
+            if put(d, bw, blk, 16 * b + j, &c0, &c1).is_none() {
+                return 16 * b;
+            }
+        }
+    }
+    16 * blocks
 }

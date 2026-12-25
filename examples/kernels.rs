@@ -64,7 +64,7 @@ fn main() {
                 ns("avx2", &mut b),
                 ns("avx512", &mut b),
             );
-            // The unpack kernel needs GFNI as well: without it the avx512 column would be scalar.
+            // The AVX-512 unpack needs GFNI as well: without it the avx512 column would be AVX2.
             #[cfg(target_arch = "x86_64")]
             let a5 = a5.filter(|_| name != "hulsken_unpack" || is_x86_feature_detected!("gfni"));
             let show = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0}"));
