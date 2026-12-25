@@ -193,3 +193,14 @@ RUN --mount=type=cache,id=isyntax-cargo-registry,target=/usr/local/cargo/registr
 # The report as build output: docker/build-push-action with `outputs: type=local,dest=quality-out`.
 FROM scratch AS quality-report
 COPY --from=quality /report /
+
+# Cache warm-up (cache.yml, push to main): the stages that depend on no crate source. The COPY only
+# makes BuildKit build the Go stage; mode=max then exports its layers with the toolchain's.
+FROM toolchain AS warm-parity
+COPY --from=go-run /sub /warm
+
+FROM toolchain AS warm-quality
+COPY --from=go-quality /in /warm
+
+FROM toolchain AS warm-bench
+COPY --from=go-oracle /out /warm
