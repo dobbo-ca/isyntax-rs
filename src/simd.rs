@@ -149,10 +149,33 @@ dispatch512! {
     fn rgba_to_ycbcr(y: &mut [u8], cb: &mut [u8], cr: &mut [u8], rgba: &[u8]);
 }
 
-/// The Hulsken bit-plane unpack (`hulsken::unpack`) for whole blocks of 64 byte positions, on
-/// the AVX-512 tier of a CPU that also has GFNI (`ISYNTAX_SIMD=avx2` or `scalar` turn it off):
-/// returns the positions done, 0 on any other tier. `lo` and `hi` say whether planes 0 to 7 and 8
-/// to 15 have any data.
+/// Writes the two rows of 4 coefficients of position `j`, where `hulsken::unpack` puts them;
+/// `None`, with possibly the first row written, if either does not fit in `d`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn put(
+    d: &mut [i16],
+    bw: usize,
+    blk: &[i32],
+    j: usize,
+    r0: &[i16; 4],
+    r1: &[i16; 4],
+) -> Option<()> {
+    let base = usize::try_from(*blk.get(j >> 1)?).ok()?;
+    let base = if j & 1 == 1 {
+        base.checked_add(bw.checked_mul(2)?)?
+    } else {
+        base
+    };
+    *d.get_mut(base..)?.first_chunk_mut()? = *r0;
+    *d.get_mut(base.checked_add(bw)?..)?.first_chunk_mut()? = *r1;
+    Some(())
+}
+
+/// The Hulsken bit-plane unpack (`hulsken::unpack`) for whole blocks of byte positions: 64 on the
+/// AVX-512 tier of a CPU that also has GFNI, else 32 with the AVX2 kernel, 16 on NEON. Returns the
+/// positions done, 0 on the scalar tier. `lo` and `hi` say whether planes 0 to 7 and 8 to 15 have
+/// any data.
 #[allow(unsafe_code)]
 pub(crate) fn unpack(
     t: Tier,
@@ -169,6 +192,19 @@ pub(crate) fn unpack(
         // avx512bw, and gfni was just detected: the features this kernel enables. Its loads and
         // stores take arrays, and its stores into `d` are indexed.
         return unsafe { avx512::unpack(d, bw, blk, p, lo, hi) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if t == Tier::Avx2 || t == Tier::Avx512 {
+        // SAFETY: both tiers are picked only if is_x86_feature_detected!("avx2") held, the one
+        // feature this kernel enables. Its loads take arrays, and its stores into `d` are checked.
+        return unsafe { avx2::unpack(d, bw, blk, p, lo, hi) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if t == Tier::Neon {
+        // SAFETY: the tier is Neon only if is_aarch64_feature_detected!("neon") held, the one
+        // feature this kernel enables. Its loads and stores take arrays, and its stores into `d`
+        // are checked.
+        return unsafe { neon::unpack(d, bw, blk, p, lo, hi) };
     }
     let _ = (t, d, bw, blk, p, lo, hi);
     0

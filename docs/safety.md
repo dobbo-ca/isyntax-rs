@@ -5,7 +5,8 @@
 ## SIMD
 
 The sample kernels of the decode (inverse 5/3 lifting and row interleave, YCoCg to RGBA, RGB16 and
-clamped samples, truncation) have a scalar reference, an AVX2 kernel on x86_64 and a NEON kernel on
+clamped samples, truncation, and the Hulsken bit-plane unpack) have a scalar reference, an AVX2
+kernel on x86_64 and a NEON kernel on
 aarch64, ported from Go's `dsp_amd64.s` and `dsp_arm64.s`. On x86_64 there is also an AVX-512 tier
 (F and BW, 32 int16 lanes, `src/simd/avx512.rs`), which Go does not have. The tier is detected
 once at first use. It is the best the CPU has: AVX-512 if `avx2`, `avx512f` and `avx512bw` are all
@@ -24,7 +25,7 @@ Unlike Go, the kernels take any shift (not only 0 and 1).
 
 The AVX-512 kernels are `lift_even`, `idwt_row`, `ycocg_to_rgba` and `samples` (the RGB16 and
 clamped-sample variants), each the AVX2 kernel at 32 lanes; `lift_odd` and `trunc_row` run their
-AVX2 kernels on the AVX-512 tier (measured, see below). Three more have no AVX2
+AVX2 kernels on the AVX-512 tier (measured, see below). Two more have no AVX2
 or NEON version and run only on the AVX-512 tier, scalar elsewhere (`dispatch512!` in `simd.rs`):
 
 - `pack64` (`region.rs`, the RGBA64 packing, 32 pixels at a time): clamp to `[0, 2^bits - 1]` with
@@ -39,8 +40,20 @@ or NEON version and run only on the AVX-512 tier, scalar elsewhere (`dispatch512
   int32 lanes (`mullo_epi32`, so no int16 overflow: the Y coefficient 38470 and the chroma
   coefficient 32768 do not fit a signed int16 for `madd_epi16`), `srli`/`srai` by 16, `max`/`min`
   and `cvtepi32_epi8`. It is bit-exact, with no rounding or overflow difference.
-- the Hulsken `unpack` (`hulsken.rs`, 64 byte positions of 16 bit planes at a time, the hottest
-  loop of the codeblock decode). Per plane half (planes 0 to 7 and 8 to 15): byte interleaves
+
+The Hulsken `unpack` (`hulsken.rs`, the hottest loop of the codeblock decode after the entropy
+decoder) has a kernel on every SIMD tier (`simd::unpack`):
+
+- AVX2 (32 byte positions at a time) and NEON (16): the 8x8 bit transpose of each plane half is
+  three rounds of delta swaps between the eight plane registers (shifts of 1, 2 and 4 with masks
+  `0x55`, `0x33`, `0x0f`), which leaves register `i` holding coefficient `i`'s byte for every
+  position; low and high bytes are interleaved to int16 and the bit 15 sign applied
+  (`(mag ^ s) - s`). Positions whose plane bytes are all zero are skipped, as in scalar, and the
+  two rows of each other position go through `put` (checked stores). They have the same result
+  and the same behaviour on a hostile `blk` as the AVX-512 kernel below. An AVX-512 CPU without
+  GFNI runs the AVX2 one.
+- AVX-512 with GFNI (64 byte positions at a time). Per plane half (planes 0 to 7 and 8 to 15):
+  byte interleaves
   (`unpack{lo,hi}_epi8`, `_epi16`, `_epi32`) bring the eight plane bytes of each position into one
   qword, then `gf2p8affine_epi64_epi8` with the selector `0x8040201008040201` and the qword as the
   matrix is the 8x8 bit transpose of `transpose8`; the planes are fed in reverse order because the
@@ -53,7 +66,7 @@ or NEON version and run only on the AVX-512 tier, scalar elsewhere (`dispatch512
   half (no plane 0 to 7, or 8 to 15), which is not.
   Only blocks of 64 positions run in the kernel; the scalar loop does the rest. The kernel needs
   GFNI as well, detected where it is called (`simd::unpack`: tier Avx512 and
-  `is_x86_feature_detected!("gfni")`), so on an AVX-512 CPU without GFNI the unpack runs scalar.
+  `is_x86_feature_detected!("gfni")`).
   It cannot panic on a hostile `blk` or a short `d`: each row is stored through a checked
   `get_mut`, a negative or too large entry stops the kernel, and it reports the positions of the
   blocks it finished, so the scalar loop redoes the rest (and panics there exactly as before on an
@@ -66,13 +79,18 @@ Features detected: `avx2`, `avx512f`, `avx512bw` (the tier) and `gfni` (the unpa
 
 - the call of a kernel in the dispatch (`simd.rs`): the tier is Avx512 only if `avx2`, `avx512f` and
   `avx512bw` were detected, the features the AVX2 and AVX-512 kernels enable;
-- the call of `simd::unpack`: as above, plus `gfni`, checked in the same `if`;
+- the call of the AVX-512 kernel in `simd::unpack`: as above, plus `gfni`, checked in the same
+  `if`;
 - the load and store helpers of `avx512.rs` (`ld`, `st`, `st2`, `st3`, `st_bytes`, `ld_bytes`,
   `ld3`, `st4_u16`, `st16`), which take `&[i16; 32]`, `&mut [i16; 32]` and the larger arrays the
   loads and stores need, so the array type proves the bounds. No other `unsafe`: the kernels are
   safe `target_feature` functions and cut their slices into arrays in safe code.
 
-For `pack64`, `rgba_to_ycbcr` and `hulsken_unpack` (no AVX2 version) the `avx2 ns` column of the
+The AVX2 and NEON unpack add: their two calls in `simd::unpack` (the tier proves `avx2`, or `neon`),
+`ld_bytes` (`&[u8; 32]`) in `avx2.rs`, and `ld_bytes` (`&[u8; 16]`) and `st4_i16` (`&mut [i16; 32]`)
+in `neon.rs`.
+
+For `pack64` and `rgba_to_ycbcr` (no AVX2 version) the `avx2 ns` column of the
 bench is the scalar code, so `avx512/avx2` there is the ratio to scalar. The `hulsken_unpack`
 avx512 column shows `-` on a CPU without GFNI.
 
