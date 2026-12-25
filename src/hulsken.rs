@@ -19,7 +19,8 @@ struct LongCode {
 /// A decode's working memory; reuse it to avoid allocation.
 pub(crate) struct Scratch {
     msg: Vec<u8>,
-    /// `symbol | len << 8`; 0 if the code is longer than [`FAST_BITS`].
+    /// `len | symbol << 8`. A code longer than [`FAST_BITS`] has length 0 and, in place of the
+    /// symbol, the index in `long` of the first code with these low [`FAST_BITS`] bits.
     fast: [u16; 1 << FAST_BITS],
     long: Vec<LongCode>,
     code: [u32; 256],
@@ -360,13 +361,22 @@ impl Scratch {
             self.size[si] = depth as u8;
             self.in_use[si] = true;
             if depth <= FAST_BITS {
-                let e = u16::from(sym) | ((depth.max(1) as u16) << 8);
+                let e = (u16::from(sym) << 8) | depth.max(1) as u16;
                 for i in 0..(1u32 << (FAST_BITS - depth)) {
                     self.fast[((i << depth) | code) as usize] = e;
                 }
             } else {
                 if self.long.len() == 256 {
                     return Err(codeblock("hulsken: too many Huffman codes"));
+                }
+                // The tree is read depth first, so codes with the same low bits are in a run.
+                let low = code as usize & FAST_MASK as usize;
+                if self
+                    .long
+                    .last()
+                    .is_none_or(|l| l.code as usize & FAST_MASK as usize != low)
+                {
+                    self.fast[low] = (self.long.len() as u16) << 8;
                 }
                 self.long.push(LongCode {
                     code,
@@ -389,11 +399,11 @@ impl Scratch {
     fn symbol(&self, r: &mut BitReader) -> Result<u8, Error> {
         let blob = r.peek();
         let e = self.fast[(blob & FAST_MASK) as usize];
-        if e != 0 {
-            r.pos += usize::from(e >> 8);
-            return Ok(e as u8);
+        if e as u8 != 0 {
+            r.pos += usize::from(e as u8);
+            return Ok((e >> 8) as u8);
         }
-        for l in &self.long {
+        for l in self.long.iter().skip(usize::from(e >> 8)) {
             if (blob as u32) & ((1u32 << l.len) - 1) == l.code {
                 r.pos += usize::from(l.len);
                 return Ok(l.sym);
@@ -435,13 +445,13 @@ impl Scratch {
             let (mut got, mut pos) = (0, r.pos);
             while got < 5 && n < ser_len && pos < end {
                 let e = self.fast[(blob & FAST_MASK) as usize];
-                if e == 0 || e as u8 == zero_sym {
+                if e as u8 == 0 || (e >> 8) as u8 == zero_sym {
                     break;
                 }
-                self.msg[n] = e as u8;
+                self.msg[n] = (e >> 8) as u8;
                 n += 1;
-                pos += usize::from(e >> 8);
-                blob >>= u32::from(e >> 8);
+                pos += usize::from(e as u8);
+                blob = blob.wrapping_shr(u32::from(e));
                 got += 1;
             }
             r.pos = pos;
@@ -568,6 +578,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A skewed block has codes over [`FAST_BITS`] under several prefixes, each found from its
+    /// `fast` entry.
+    #[test]
+    fn long_codes() {
+        let mut r = Rng::new(7);
+        let mut s = Scratch::new();
+        for version in [1u8, 2] {
+            // Each bit is rarer than the one below it: plane bytes of very unequal frequency.
+            let want: Vec<i16> = (0..3 * 128 * 128)
+                .map(|_| (r.next_u64() & r.next_u64() & r.next_u64()) as i16 & 0x7fff)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|v| v >> r.below(12))
+                .collect();
+            let p = HulskenParams {
+                version,
+                zero_symbol: 0,
+                counter_bits: 4,
+            };
+            let src = encode_hulsken(&want, 3, 128, 128, p);
+            let mut got = vec![0i16; want.len()];
+            decode(&mut got, &src, 3, 128, 128, version, &mut s).unwrap();
+            assert_eq!(got, want, "v{version}");
+            let mut low: Vec<u32> = s.long.iter().map(|l| l.code & FAST_MASK as u32).collect();
+            low.dedup();
+            assert!(low.len() > 1, "v{version}: {} long prefixes", low.len());
         }
     }
 
