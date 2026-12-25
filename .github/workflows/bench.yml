@@ -12,10 +12,15 @@ concurrency:
   cancel-in-progress: ${{ !!inputs.ref }}
 jobs:
   # Not a required check. The Go and Rust decodes of the fixtures run in one container, so the
-  # ratio compares the same machine.
+  # ratio compares the same machine. One job per table of bench.sh (SHARD), to stay under 5 minutes:
+  # each table times Go and Rust on the same runner; different tables may run on different CPUs.
   bench:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
@@ -34,17 +39,18 @@ jobs:
           push: false
           tags: isyntax-bench:local
           cache-from: type=gha,scope=isyntax-rs-bench
-          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isyntax-rs-bench' || '' }}
+          cache-to: ${{ !inputs.ref && strategy.job-index == 0 && 'type=gha,mode=max,scope=isyntax-rs-bench' || '' }}
       # docker run, not a RUN layer: a BuildKit cache hit would skip the timing.
       # shell: bash is `bash -eo pipefail`: a pixel-hash mismatch or a ratio over 1.10 (bench.sh
       # exits non-zero and prints a FAIL line) fails the step although tee ends the pipe.
       - shell: bash
         run: |
           { echo '### Decode time of level 0 of the fixtures, ms (lower is better)'; echo
-            docker run --rm isyntax-bench:local sh tests/parity/bench.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
+            docker run --rm -e SHARD=${{ strategy.job-index }} -e SHARDS=${{ strategy.job-total }} \
+              isyntax-bench:local sh tests/parity/bench.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
       # The SIMD kernels per tier (scalar, AVX2, AVX-512): the table decides which AVX-512
       # kernels stay (docs/safety.md).
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && strategy.job-index == 0 }}
         shell: bash
         run: |
           { echo '### SIMD kernels, ns per call (lower is better)'; echo

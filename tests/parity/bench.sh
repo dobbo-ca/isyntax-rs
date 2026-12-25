@@ -15,12 +15,16 @@
 # the fastest Rust time of the last batch of rounds. After ROUNDS rounds, a fixture whose Go or Rust
 # spread is above SPREAD (default 1.25) is run alone for RETRY_ROUNDS (default ROUNDS) more rounds,
 # up to twice; the table takes the fastest over all the rounds. The retries are listed on stderr.
+# SHARD=I SHARDS=N (bench.yml: one job per shard) runs only the tables whose position, from 0, is I
+# modulo N, so every table is in exactly one shard. The default, 0 of 1, runs them all.
 set -eu
 export LC_ALL=C
 n=${1:-10}
 rounds=${2:-7}
 spread=${SPREAD:-1.25}
 retry_rounds=${RETRY_ROUNDS:-$rounds}
+shard=${SHARD:-0} shards=${SHARDS:-1} tables=0
+[ "$shard" -lt "$shards" ] || { echo "SHARD $shard is not below SHARDS $shards" >&2; exit 2; }
 oracle=${ORACLE:-oracle} bench=${BENCH:-bench}
 bad=0
 tab=$(printf '\t')
@@ -60,6 +64,8 @@ run_rounds() {
 # empty) against Rust with `max_threads` RUST_THREADS (empty: the default), both under PIN (a
 # command prefix, or empty). Go and Rust alternate round by round. The pixels must be the same.
 table() {
+  tables=$((tables + 1))
+  [ "$(((tables - 1) % shards))" -eq "$shard" ] || return 0
   title=$1 label=$2 genv=$3 rthreads=$4 pin=$5 gate=$6
   w=$t/$label
   mkdir -p "$w"
