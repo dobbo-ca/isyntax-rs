@@ -15,6 +15,13 @@
   Waiting for helpers there would make the worker take its next job, often another decode, on top of
   the one waiting, until the stack overflows. A loop over many tiles or regions is parallel already;
   to split one large region over threads, call it from a thread that is not a rayon worker.
+- A `ReadAt::read_at` runs while other threads may be waiting for what it reads. It must not wait on
+  rayon work (`par_iter`, `join`, `scope`, `install`) on the thread that called it (parallel
+  decryption or decompression of a block, say), nor call back into a decode of the same image: either
+  can deadlock until the decode is cancelled. A waiting rayon worker takes other jobs, which may be
+  a decode that waits for the read under it. `max_threads = 1` does not prevent it when the decode
+  is called from a rayon worker. Do such work on threads that are not rayon's, for example with
+  `std::thread::scope`.
 - A `Decoder` is a cheap handle (clones share one store behind a mutex, locked for a push or a pop per
   buffer), so workers can share one or hold one each. With `max_threads = 1` and a warm `Decoder` a
   call allocates nothing. With more threads a region still allocates its list of row pieces and the
