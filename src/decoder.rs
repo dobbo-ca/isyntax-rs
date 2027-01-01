@@ -4,7 +4,7 @@
 //! formats and regions are in `region.rs`.
 
 use crate::budget::{Acct, Budget, Charge, lock};
-use crate::cache::{Buf, Cache, Key};
+use crate::cache::{self, Buf, Cache, Key};
 use crate::container::{self, BLOCK_SIZE, Block, Header, Tile, TileKey};
 use crate::error::check_cancel;
 use crate::parallel::{Gauge, ThreadPool};
@@ -15,7 +15,7 @@ use crate::{Error, Limits, dsp, hulsken};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The codeblock side.
 pub(crate) const BS: usize = BLOCK_SIZE as usize;
@@ -76,17 +76,36 @@ fn default_cache_total(grid_w: i64, limit: u64) -> u64 {
 /// `total` split by `POOL_SHARE`. A small share of edges of the recon tiles is raised to 9 entries
 /// per level, what one tile's recursion needs: with fewer, it computes the shared parents again at
 /// every level, which is exponential in `levels`.
-fn new_pools(total: u64, levels: usize, budget: &Arc<Budget>) -> [Cache; 4] {
+fn new_pools(total: u64, levels: usize) -> [Cache; 4] {
     let floor = (levels * 9 * 12 * EDGE_LEN * size_of::<i16>()) as u64;
     std::array::from_fn(|k| {
         let mut max = total * POOL_SHARE[k] / 64;
         if k == Kind::ReconEdge as usize {
             max = max.max(floor);
         }
-        let mut c = Cache::new(max, budget.clone());
+        let mut c = Cache::new(max);
         c.kind = k;
         c
     })
+}
+
+/// An image's idle scratch.
+type Pooled = Mutex<Vec<Box<Scratch>>>;
+
+/// What one image (or view) keeps charged while idle, which any image on the same budget may
+/// evict.
+pub(crate) struct Idle {
+    caches: [Weak<Mutex<cache::Inner>>; 4],
+    scratch: Weak<Pooled>,
+}
+
+impl Idle {
+    fn of(pools: &[Cache; 4], scratch: &Arc<Pooled>) -> Idle {
+        Idle {
+            caches: std::array::from_fn(|k| Arc::downgrade(pools[k].entries())),
+            scratch: Arc::downgrade(scratch),
+        }
+    }
 }
 
 fn key(v: u8, s: usize, x: i64, y: i64) -> Key {
@@ -114,7 +133,9 @@ pub struct Image {
     pub(crate) planes: bool,
     /// One cache per [`Kind`].
     pub(crate) pools: [Cache; 4],
-    pub(crate) scratch: Mutex<Vec<Box<Scratch>>>,
+    pub(crate) scratch: Arc<Pooled>,
+    /// This image and its views, see [`Image::reserve`].
+    family: Arc<Mutex<Vec<Idle>>>,
     /// The SDK default truncation; `None` is none.
     pub(crate) tt: Option<&'static TruncTable>,
     /// The recon variant of output tiles.
@@ -277,13 +298,17 @@ impl Image {
         // header that alone is over the limit does not open.
         budget.reserve(kept_bytes(&h, &tiles))?;
         let total = default_cache_total(h.grid_w, limits.max_alloc);
+        let pools = new_pools(total, h.levels);
+        let scratch = Arc::default();
+        let family = Arc::new(Mutex::new(vec![Idle::of(&pools, &scratch)]));
         Ok(Image {
             r,
             version: if h.compressor == 19 { 2 } else { 1 },
             shift: u32::from(h.bits_stored == 9),
             planes: h.rgb,
-            pools: new_pools(total, h.levels, &budget),
-            scratch: Mutex::new(Vec::new()),
+            pools,
+            scratch,
+            family,
             tt: None,
             out: 0,
             tiles: Arc::new(tiles),
@@ -299,7 +324,8 @@ impl Image {
     /// Sets how many bytes this image and its views ([`Image::sdk_truncated`],
     /// [`Image::wide_grid`]) may hold together in coefficient caches and scratch, and returns the
     /// previous limit (`Limits::max_alloc` at first); `u64::MAX` is none. A decode that would pass
-    /// the limit evicts its image's cached coefficients first, then fails with
+    /// the limit evicts idle cached coefficients and scratch first, its image's before its views',
+    /// then fails with
     /// [`Error::MemoryLimit`] rather than allocate; one that needs more than the whole limit fails
     /// with [`Error::AllocLimit`]. Go's `SetMemoryLimit` is process-wide; this one is per image.
     /// It replaces `Limits::max_alloc` for the image and its views; it cannot fail.
@@ -339,7 +365,7 @@ impl Image {
 
     /// A view of this image with its own caches, `total` bytes in all.
     fn view(&self, h: Arc<Header>, total: u64) -> Image {
-        let mut pools = new_pools(total, h.levels, &self.budget);
+        let mut pools = new_pools(total, h.levels);
         let mut scratch = Vec::new();
         if let Some(d) = &self.dec {
             for c in &mut pools {
@@ -348,6 +374,11 @@ impl Image {
             // As in `with_decoder`: the pool of a view does not allocate either.
             let _ = scratch.try_reserve(self.threads.min(64));
         }
+        let scratch = Arc::new(Mutex::new(scratch));
+        let mut family = lock(&self.family);
+        family.retain(|m| m.scratch.strong_count() > 0); // dropped views
+        family.push(Idle::of(&pools, &scratch));
+        drop(family);
         Image {
             r: self.r.clone(),
             h,
@@ -356,7 +387,8 @@ impl Image {
             shift: self.shift,
             planes: self.planes,
             pools,
-            scratch: Mutex::new(scratch),
+            scratch,
+            family: self.family.clone(),
             tt: self.tt,
             out: self.out,
             budget: self.budget.clone(),
@@ -647,33 +679,46 @@ impl Image {
         Ok(())
     }
 
-    /// Charges `n` bytes, evicting this image's cached coefficients first (the SDK-truncated and
-    /// wide views have their own).
+    /// Charges `n` bytes, evicting what is idle first: this image's cached coefficients and
+    /// scratch, then those of the other images on the budget (the SDK-truncated and wide views).
     pub(crate) fn reserve(&self, n: u64) -> Result<Charge, Error> {
         loop {
             match Charge::new(&self.budget, n) {
                 Err(Error::MemoryLimit) => {
-                    let mut evicted = false;
-                    for c in &self.pools {
-                        evicted = evicted || c.evict_oldest(None);
+                    let own = self.pools.each_ref().map(|c| &**c.entries());
+                    if self.evict_idle(own, &self.scratch) {
+                        continue;
                     }
-                    // Then a pooled scratch nobody is using.
-                    let idle = if evicted {
-                        None
-                    } else {
-                        lock(&self.scratch).pop()
-                    };
-                    if let Some(sc) = idle {
-                        self.recycle(sc);
-                        evicted = true;
-                    }
-                    if !evicted {
+                    let other = lock(&self.family).iter().any(|m| {
+                        let c = m.caches.each_ref().map(Weak::upgrade);
+                        let (Some(s), [Some(a), Some(b), Some(d), Some(e)]) =
+                            (m.scratch.upgrade(), c)
+                        else {
+                            return false;
+                        };
+                        self.evict_idle([&a, &b, &d, &e], &s)
+                    });
+                    if !other {
                         return Err(Error::MemoryLimit);
                     }
                 }
                 r => return r,
             }
         }
+    }
+
+    /// Evicts one cached entry, else one pooled scratch; false if there is neither.
+    fn evict_idle(&self, caches: [&Mutex<cache::Inner>; 4], scratch: &Pooled) -> bool {
+        let dec = self.dec.as_ref();
+        if caches.iter().any(|c| cache::evict_oldest(c, None, dec)) {
+            return true;
+        }
+        let idle = lock(scratch).pop();
+        let found = idle.is_some();
+        if let Some(sc) = idle {
+            self.recycle(sc);
+        }
+        found
     }
 
     /// Releases `sc`'s charge and gives it to the decoder, if there is one.
@@ -734,21 +779,27 @@ impl Image {
         if s == self.h.levels - 1 {
             n += 3 * AREA;
         }
-        self.pools[Kind::Coef as usize].get(key(0, s, x, y), n, cancel, |data| {
-            let Some(t) = self.tile(s, x, y) else {
-                return Err(Error::Internal(format!("tile ({s}, {x}, {y}) is absent")));
-            };
-            let mut sc = self.get_scratch()?;
-            for (c, (h, ll)) in t.h.iter().zip(&t.ll).enumerate() {
-                let dst = &mut data[c * 3 * AREA..(c + 1) * 3 * AREA];
-                self.codeblock(cancel, &mut sc, *h, dst, 3)?;
-                if n > COEF_LEN {
-                    let dst = &mut data[COEF_LEN + c * AREA..COEF_LEN + (c + 1) * AREA];
-                    self.codeblock(cancel, &mut sc, *ll, dst, 1)?;
+        self.pools[Kind::Coef as usize].get(
+            key(0, s, x, y),
+            n,
+            cancel,
+            &|n| self.reserve(n),
+            |data| {
+                let Some(t) = self.tile(s, x, y) else {
+                    return Err(Error::Internal(format!("tile ({s}, {x}, {y}) is absent")));
+                };
+                let mut sc = self.get_scratch()?;
+                for (c, (h, ll)) in t.h.iter().zip(&t.ll).enumerate() {
+                    let dst = &mut data[c * 3 * AREA..(c + 1) * 3 * AREA];
+                    self.codeblock(cancel, &mut sc, *h, dst, 3)?;
+                    if n > COEF_LEN {
+                        let dst = &mut data[COEF_LEN + c * AREA..COEF_LEN + (c + 1) * AREA];
+                        self.codeblock(cancel, &mut sc, *ll, dst, 1)?;
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn codeblock(
@@ -806,18 +857,24 @@ impl Image {
         v: u8,
         cancel: &AtomicBool,
     ) -> Result<Arc<Buf>, Error> {
-        self.pools[Kind::Recon as usize].get(key(v, s, x, y), RECON_LEN, cancel, |data| {
-            let d = self.gather(s, x, y, v, cancel)?;
-            let mut sc = self.get_scratch()?;
-            self.transform(&d, &mut sc, v);
-            for (c, idwt) in sc.idwt.iter().enumerate() {
-                for r in 0..TS {
-                    data[c * PLANE + r * TS..][..TS]
-                        .copy_from_slice(&idwt[(FIRST + r) * W + FIRST..][..TS]);
+        self.pools[Kind::Recon as usize].get(
+            key(v, s, x, y),
+            RECON_LEN,
+            cancel,
+            &|n| self.reserve(n),
+            |data| {
+                let d = self.gather(s, x, y, v, cancel)?;
+                let mut sc = self.get_scratch()?;
+                self.transform(&d, &mut sc, v);
+                for (c, idwt) in sc.idwt.iter().enumerate() {
+                    for r in 0..TS {
+                        data[c * PLANE + r * TS..][..TS]
+                            .copy_from_slice(&idwt[(FIRST + r) * W + FIRST..][..TS]);
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     /// The margins of `coef` that the neighbours read.
@@ -829,13 +886,19 @@ impl Image {
         cancel: &AtomicBool,
     ) -> Result<Arc<Buf>, Error> {
         let nb = if s == self.h.levels - 1 { 12 } else { 9 };
-        self.pools[Kind::CoefEdge as usize].get(key(0, s, x, y), nb * EDGE_LEN, cancel, |e| {
-            let cf = self.coef(s, x, y, cancel)?;
-            for b in 0..nb {
-                put_edge(&mut e[b * EDGE_LEN..], &cf.data[b * AREA..], BS);
-            }
-            Ok(())
-        })
+        self.pools[Kind::CoefEdge as usize].get(
+            key(0, s, x, y),
+            nb * EDGE_LEN,
+            cancel,
+            &|n| self.reserve(n),
+            |e| {
+                let cf = self.coef(s, x, y, cancel)?;
+                for b in 0..nb {
+                    put_edge(&mut e[b * EDGE_LEN..], &cf.data[b * AREA..], BS);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// The margins of `recon`'s quadrants, colour-major.
@@ -847,18 +910,24 @@ impl Image {
         v: u8,
         cancel: &AtomicBool,
     ) -> Result<Arc<Buf>, Error> {
-        self.pools[Kind::ReconEdge as usize].get(key(v, s, x, y), 12 * EDGE_LEN, cancel, |e| {
-            let rec = self.recon(s, x, y, v, cancel)?;
-            for b in 0..12 {
-                let q = b % 4;
-                put_edge(
-                    &mut e[b * EDGE_LEN..],
-                    &rec.data[b / 4 * PLANE + q / 2 * BS * TS + q % 2 * BS..],
-                    TS,
-                );
-            }
-            Ok(())
-        })
+        self.pools[Kind::ReconEdge as usize].get(
+            key(v, s, x, y),
+            12 * EDGE_LEN,
+            cancel,
+            &|n| self.reserve(n),
+            |e| {
+                let rec = self.recon(s, x, y, v, cancel)?;
+                for b in 0..12 {
+                    let q = b % 4;
+                    put_edge(
+                        &mut e[b * EDGE_LEN..],
+                        &rec.data[b / 4 * PLANE + q / 2 * BS * TS + q % 2 * BS..],
+                        TS,
+                    );
+                }
+                Ok(())
+            },
+        )
     }
 
     /// What tile `(s, x, y)` reads: the full centre and the neighbours' edges.

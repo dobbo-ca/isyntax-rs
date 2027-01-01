@@ -4,7 +4,7 @@
 //! stays charged, until the decode drops it.
 
 use crate::Error;
-use crate::budget::{Budget, Charge, lock};
+use crate::budget::{Charge, lock};
 use crate::reuse::Decoder;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,7 +50,8 @@ pub(crate) enum Slot {
     },
 }
 
-struct Inner {
+/// The entries of one [`Cache`].
+pub(crate) struct Inner {
     map: HashMap<Key, Slot>,
     /// Bytes of the ready entries.
     bytes: u64,
@@ -58,14 +59,40 @@ struct Inner {
 }
 
 pub(crate) struct Cache {
-    inner: Mutex<Inner>,
+    /// Shared so that a view on the same budget can evict from it, see `Image::reserve`.
+    inner: Arc<Mutex<Inner>>,
     cv: Condvar,
     /// Bytes the ready entries may hold.
     pub max: u64,
-    budget: Arc<Budget>,
     /// Which of an image's four caches this is, to find its map again in a [`Decoder`].
     pub(crate) kind: usize,
     dec: Option<Decoder>,
+}
+
+/// Drops the least recently used ready entry other than `keep`, its buffer to `dec`; false if
+/// there is none.
+/// ponytail: a scan of the entries, a few thousand at most; an ordered index if it shows up.
+pub(crate) fn evict_oldest(inner: &Mutex<Inner>, keep: Option<Key>, dec: Option<&Decoder>) -> bool {
+    let mut g = lock(inner);
+    let oldest = g
+        .map
+        .iter()
+        .filter_map(|(k, s)| match s {
+            Slot::Ready { used, .. } if Some(*k) != keep => Some((*used, *k)),
+            _ => None,
+        })
+        .min_by_key(|&(used, _)| used)
+        .map(|(_, k)| k);
+    let Some(k) = oldest else {
+        return false;
+    };
+    if let Some(Slot::Ready { buf, .. }) = g.map.remove(&k) {
+        g.bytes -= 2 * buf.data.len() as u64;
+        if let (Some(d), Some(b)) = (dec, Buf::free(buf)) {
+            d.put_buf(b);
+        }
+    }
+    true
 }
 
 enum Look {
@@ -75,16 +102,15 @@ enum Look {
 }
 
 impl Cache {
-    pub(crate) fn new(max: u64, budget: Arc<Budget>) -> Cache {
+    pub(crate) fn new(max: u64) -> Cache {
         Cache {
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 map: HashMap::new(),
                 bytes: 0,
                 clock: 0,
-            }),
+            })),
             cv: Condvar::new(),
             max,
-            budget,
             kind: 0,
             dec: None,
         }
@@ -92,21 +118,29 @@ impl Cache {
 
     /// Takes entries, maps and their buffers from `d` from now on, and gives them back to it.
     pub(crate) fn set_decoder(&mut self, d: Decoder) {
-        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut inner = lock(&self.inner);
         if inner.map.is_empty()
             && let Some(map) = d.take_map(self.kind)
         {
             inner.map = map;
         }
+        drop(inner);
         self.dec = Some(d);
     }
 
+    /// The entries, for an eviction from outside, see [`evict_oldest`].
+    pub(crate) fn entries(&self) -> &Arc<Mutex<Inner>> {
+        &self.inner
+    }
+
     /// Returns `key`'s entry, computing it with `fill` (into `n` zeroed int16) if no thread has.
+    /// `reserve` charges a new entry.
     pub(crate) fn get(
         &self,
         key: Key,
         n: usize,
         cancel: &AtomicBool,
+        reserve: &dyn Fn(u64) -> Result<Charge, Error>,
         fill: impl FnOnce(&mut [i16]) -> Result<(), Error>,
     ) -> Result<Arc<Buf>, Error> {
         loop {
@@ -141,7 +175,7 @@ impl Cache {
                 }
                 Look::Create => {
                     drop(g);
-                    return self.fill(key, n, fill);
+                    return self.fill(key, n, reserve, fill);
                 }
             }
         }
@@ -151,12 +185,13 @@ impl Cache {
         &self,
         key: Key,
         n: usize,
+        reserve: &dyn Fn(u64) -> Result<Charge, Error>,
         fill: impl FnOnce(&mut [i16]) -> Result<(), Error>,
     ) -> Result<Arc<Buf>, Error> {
         let size = 2 * n as u64;
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<Arc<Buf>, Error> {
-                let charge = self.reserve(size)?;
+                let charge = reserve(size)?;
                 let (mut buf, reused) = match self.dec.as_ref().and_then(|d| d.take_buf(n)) {
                     Some(b) => (b, true),
                     None => {
@@ -231,39 +266,9 @@ impl Cache {
         out
     }
 
-    /// Charges `n` bytes, evicting this cache's entries while others hold the memory.
-    fn reserve(&self, n: u64) -> Result<Charge, Error> {
-        loop {
-            match Charge::new(&self.budget, n) {
-                Err(Error::MemoryLimit) if self.evict_oldest(None) => {}
-                r => return r,
-            }
-        }
-    }
-
-    /// Drops the least recently used ready entry other than `keep`; false if there is none.
-    /// ponytail: a scan of the entries, a few thousand at most; an ordered index if it shows up.
+    /// [`evict_oldest`] of this cache.
     pub(crate) fn evict_oldest(&self, keep: Option<Key>) -> bool {
-        let mut g = lock(&self.inner);
-        let oldest = g
-            .map
-            .iter()
-            .filter_map(|(k, s)| match s {
-                Slot::Ready { used, .. } if Some(*k) != keep => Some((*used, *k)),
-                _ => None,
-            })
-            .min_by_key(|&(used, _)| used)
-            .map(|(_, k)| k);
-        let Some(k) = oldest else {
-            return false;
-        };
-        if let Some(Slot::Ready { buf, .. }) = g.map.remove(&k) {
-            g.bytes -= 2 * buf.data.len() as u64;
-            if let (Some(d), Some(b)) = (&self.dec, Buf::free(buf)) {
-                d.put_buf(b);
-            }
-        }
-        true
+        evict_oldest(&self.inner, keep, self.dec.as_ref())
     }
 
     /// Counts a centre use of `key`; true at the `n`th (see `Image::retire`).
@@ -296,8 +301,7 @@ impl Drop for Cache {
         let Some(d) = self.dec.take() else {
             return;
         };
-        let mut map =
-            std::mem::take(&mut self.inner.get_mut().unwrap_or_else(|e| e.into_inner()).map);
+        let mut map = std::mem::take(&mut lock(&self.inner).map);
         for (_, slot) in map.drain() {
             if let Slot::Ready { buf, .. } = slot
                 && let Some(b) = Buf::free(buf)
