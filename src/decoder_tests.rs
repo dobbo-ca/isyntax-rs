@@ -2131,3 +2131,51 @@ fn decoder_keeps_at_most_max_alloc() {
         );
     }
 }
+
+/// A dimension range that wraps to `i64::MIN` is a header error, not an image of 2^63 pixels.
+#[test]
+fn size_that_wraps_is_refused() {
+    fn attr(g: u16, e: u16, v: &str) -> String {
+        format!("<Attribute Group=\"0x{g:x}\" Element=\"0x{e:x}\">{v}</Attribute>")
+    }
+    fn arr(g: u16, e: u16, objs: &[String]) -> String {
+        let o: String = (objs.iter())
+            .map(|o| format!("<DataObject>{o}</DataObject>"))
+            .collect();
+        attr(g, e, &format!("<Array>{o}</Array>"))
+    }
+    fn ranges(r: [&str; 4]) -> String {
+        arr(0x301D, 0x200A, &r.map(|r| attr(0x301D, 0x200B, r)))
+    }
+    let big = "0 1 9223372036854775807"; // end + step - start wraps to i64::MIN
+    let ok = "0 1 127";
+    for (x, y) in [(big, big), (big, ok), (ok, big)] {
+        let wsi = attr(0x301D, 0x1004, "WSI")
+            + &arr(0x301D, 0x2000, &[ranges([x, y, "0 1 2", "0 1 0"])])
+            + &arr(
+                0x301D,
+                0x2009,
+                &[attr(0x28, 0x101, "8")
+                    + &attr(0x301D, 0x200F, "16")
+                    + &arr(
+                        0x301D,
+                        0x200A,
+                        &[attr(0x301D, 0x200B, ok), attr(0x301D, 0x200B, ok)],
+                    )],
+            )
+            + &attr(0x301D, 0x201F, "AAAAAA==");
+        let file = format!(
+            "<r>{}{}</r>\u{4}",
+            arr(0x301D, 0x1003, &[wsi]),
+            attr(0x301D, 0x1001, "100.5")
+        )
+        .into_bytes();
+        let n = file.len() as u64;
+        let limits = Limits {
+            max_pixels: 1000,
+            ..Limits::default()
+        };
+        let r = Image::open(file, n, &limits, &go()).map(|m| m.level(0));
+        assert!(matches!(r, Err(Error::Header(_))), "{x} / {y}: {r:?}");
+    }
+}

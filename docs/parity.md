@@ -141,6 +141,9 @@ seeded by `oracle -genseeds` with their `f.Add` values (the Go repo has no `test
   one chunk; Go's 256 MiB + 1 is the same rule).
 - `YCbCr::new` takes `&Limits`, and sizes 4:2:0 chroma as the decoder indexes it, which is one
   sample more than `image.NewYCbCr` when `max_x` or `max_y` is 0 (Go's own decode panics there).
+- The image size is the padded size less the margins, saturating: a dimension range whose step count
+  wraps to near `i64::MIN` is `Error::Header`. Go's subtraction wraps to a huge positive size, which
+  passes the same check.
 
 ## Error mapping
 

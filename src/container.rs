@@ -480,8 +480,8 @@ impl Header {
         }
         self.levels = levels as usize;
         let pad = (3i64 << levels) - 3;
-        self.width = self.padded_w.wrapping_sub(2 * pad);
-        self.height = self.padded_h.wrapping_sub(2 * pad);
+        self.width = self.padded_w.saturating_sub(2 * pad);
+        self.height = self.padded_h.saturating_sub(2 * pad);
         if self.width <= 0 || self.height <= 0 || self.padded_w > 1 << 30 || self.padded_h > 1 << 30
         {
             return Err(hdr(format!("image {}x{}", self.width, self.height)));
