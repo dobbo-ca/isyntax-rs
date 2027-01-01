@@ -2201,15 +2201,17 @@ fn one_pixel_under_a_small_limit_is_quick_and_cancellable() {
     };
     let m = open_with(&s, &limits).unwrap().wide_grid();
     let c = go();
-    let late = std::thread::scope(|sc| {
+    // The decode takes milliseconds, and seconds without the floor: the cancel ends it after one.
+    let got = std::thread::scope(|sc| {
         let h = sc.spawn(|| m.decode_region_rgba(0, Rect::new(0, 0, 1, 1), &mut [0; 4], 4, &c));
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        c.store(true, Ordering::Relaxed);
         let t = std::time::Instant::now();
-        let _ = h.join().unwrap();
-        t.elapsed()
+        while !h.is_finished() && t.elapsed().as_secs() < 1 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        c.store(true, Ordering::Relaxed);
+        h.join().unwrap()
     });
-    assert!(late.as_millis() < 500, "returned {late:?} after the cancel");
+    assert_eq!(got, Ok(()), "not finished in a second");
     assert_eq!(
         m.recon(1, 0, 0, 0, &c).map(|_| ()),
         Err(Error::Cancelled),
