@@ -1,10 +1,12 @@
 //! Tests of the tile and region decoder on synthetic files: port of `internal/decoder`'s and
 //! `internal/isyntax`'s tests that do not need slide data (`ISYNTAX_SLIDES`, `ISYNTAX_ORACLE`).
 
-use crate::budget::{Acct, lock};
+use crate::budget::{Acct, Charge, lock};
 use crate::cache::{Cache, Key};
 use crate::container::{Block, Header, Tile, TileKey};
-use crate::decoder::{AREA, BS, Image, Kind, READ_BYTES, SCRATCH_BYTES, TS, occupancy_envelopes};
+use crate::decoder::{
+    AREA, BS, Held, Image, Kind, READ_BYTES, SCRATCH_BYTES, TS, occupancy_envelopes,
+};
 use crate::dsp::rgb_to_ycbcr;
 use crate::fixture::{self, FileSpec};
 use crate::testutil::Rng;
@@ -616,7 +618,7 @@ fn scratch_evicts_own_cache() {
     };
     drop(
         m.pools[Kind::Coef as usize]
-            .get(k, held / 2, &go(), |_| Ok(()))
+            .get(k, held / 2, &go(), &|n| m.reserve(n), |_| Ok(()))
             .unwrap(),
     );
     // One byte short without eviction.
@@ -721,10 +723,15 @@ fn header_is_charged_and_shared() {
     );
 }
 
+/// Charges a cache entry of a test to a budget of its own.
+fn unlimited(n: u64) -> Result<Charge, Error> {
+    Charge::new(&Arc::new(crate::budget::Budget::new(u64::MAX)), n)
+}
+
 /// A retired entry goes before older ones.
 #[test]
 fn demote_evicts_first() {
-    let c = Cache::new(2 * 2 * 8, Arc::new(crate::budget::Budget::new(u64::MAX))); // room for two 8-sample entries
+    let c = Cache::new(2 * 2 * 8); // room for two 8-sample entries
     let key = |x: i32| Key {
         v: 0,
         s: 0,
@@ -732,7 +739,7 @@ fn demote_evicts_first() {
         y: 0,
     };
     for x in 0..3 {
-        let _buf = c.get(key(x), 8, &go(), |_| Ok(())).unwrap();
+        let _buf = c.get(key(x), 8, &go(), &unlimited, |_| Ok(())).unwrap();
         if x == 1 {
             c.demote(&key(x));
         }
@@ -745,7 +752,7 @@ fn demote_evicts_first() {
 /// A fill that panics leaves no pending slot: the next get computes the entry.
 #[test]
 fn cache_fill_panic_frees_the_slot() {
-    let c = Cache::new(1 << 20, Arc::new(crate::budget::Budget::new(u64::MAX)));
+    let c = Cache::new(1 << 20);
     let k = Key {
         v: 0,
         s: 0,
@@ -753,10 +760,10 @@ fn cache_fill_panic_frees_the_slot() {
         y: 0,
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = c.get(k, 8, &go(), |_| panic!("fill"));
+        let _ = c.get(k, 8, &go(), &unlimited, |_| panic!("fill"));
     }));
     assert!(r.is_err());
-    let b = c.get(k, 8, &go(), |d| {
+    let b = c.get(k, 8, &go(), &unlimited, |d| {
         d.fill(3);
         Ok(())
     });
@@ -765,7 +772,7 @@ fn cache_fill_panic_frees_the_slot() {
 
 #[test]
 fn cache_computes_once_and_reports_failures() {
-    let c = Cache::new(1 << 20, Arc::new(crate::budget::Budget::new(u64::MAX)));
+    let c = Cache::new(1 << 20);
     let k = Key {
         v: 0,
         s: 1,
@@ -777,7 +784,7 @@ fn cache_computes_once_and_reports_failures() {
         for _ in 0..8 {
             s.spawn(|| {
                 let b = c
-                    .get(k, 16, &go(), |d| {
+                    .get(k, 16, &go(), &unlimited, |d| {
                         calls.fetch_add(1, Ordering::Relaxed);
                         std::thread::sleep(std::time::Duration::from_millis(30));
                         d.fill(7);
@@ -797,11 +804,12 @@ fn cache_computes_once_and_reports_failures() {
         y: 4,
     };
     assert_eq!(
-        c.get(k2, 16, &go(), |_| Err(Error::Cancelled)).err(),
+        c.get(k2, 16, &go(), &unlimited, |_| Err(Error::Cancelled))
+            .err(),
         Some(Error::Cancelled)
     );
     assert!(!c.contains(&k2));
-    c.get(k2, 16, &go(), |_| Ok(())).unwrap();
+    c.get(k2, 16, &go(), &unlimited, |_| Ok(())).unwrap();
     assert!(c.contains(&k2));
 }
 
@@ -1387,7 +1395,8 @@ fn wide_grid() {
     let (ms, refs) = (sdk(&m), sdk(&reference));
     for (m, reference) in [(&m, &reference), (&ms, &refs)] {
         let v = m.wide_grid();
-        for k in 0..4 {
+        // Pool 3, the recon edges, has a floor by level count.
+        for k in 0..3 {
             assert!(v.pools[k].max <= m.pools[k].max / 8, "pool {k}");
         }
         for level in 0..=v.h.levels {
@@ -2128,6 +2137,179 @@ fn decoder_keeps_at_most_max_alloc() {
         assert!(
             max_alloc < 64 << 20 || d.held() > 0,
             "max_alloc {max_alloc}"
+        );
+    }
+}
+
+/// A dimension range that wraps to `i64::MIN` is a header error, not an image of 2^63 pixels.
+#[test]
+fn size_that_wraps_is_refused() {
+    fn attr(g: u16, e: u16, v: &str) -> String {
+        format!("<Attribute Group=\"0x{g:x}\" Element=\"0x{e:x}\">{v}</Attribute>")
+    }
+    fn arr(g: u16, e: u16, objs: &[String]) -> String {
+        let o: String = (objs.iter())
+            .map(|o| format!("<DataObject>{o}</DataObject>"))
+            .collect();
+        attr(g, e, &format!("<Array>{o}</Array>"))
+    }
+    fn ranges(r: [&str; 4]) -> String {
+        arr(0x301D, 0x200A, &r.map(|r| attr(0x301D, 0x200B, r)))
+    }
+    let big = "0 1 9223372036854775807"; // end + step - start wraps to i64::MIN
+    let ok = "0 1 127";
+    for (x, y) in [(big, big), (big, ok), (ok, big)] {
+        let wsi = attr(0x301D, 0x1004, "WSI")
+            + &arr(0x301D, 0x2000, &[ranges([x, y, "0 1 2", "0 1 0"])])
+            + &arr(
+                0x301D,
+                0x2009,
+                &[attr(0x28, 0x101, "8")
+                    + &attr(0x301D, 0x200F, "16")
+                    + &arr(
+                        0x301D,
+                        0x200A,
+                        &[attr(0x301D, 0x200B, ok), attr(0x301D, 0x200B, ok)],
+                    )],
+            )
+            + &attr(0x301D, 0x201F, "AAAAAA==");
+        let file = format!(
+            "<r>{}{}</r>\u{4}",
+            arr(0x301D, 0x1003, &[wsi]),
+            attr(0x301D, 0x1001, "100.5")
+        )
+        .into_bytes();
+        let n = file.len() as u64;
+        let limits = Limits {
+            max_pixels: 1000,
+            ..Limits::default()
+        };
+        let r = Image::open(file, n, &limits, &go()).map(|m| m.level(0));
+        assert!(matches!(r, Err(Error::Header(_))), "{x} / {y}: {r:?}");
+    }
+}
+
+/// Under a small limit, a level must not cost several times the one above it. Missing tiles read no
+/// codeblock, so `gather` polls `cancel`.
+#[test]
+fn one_pixel_under_a_small_limit_is_quick_and_cancellable() {
+    let mut s = const_spec(100, 8);
+    (s.levels, s.width, s.height) = (12, 1, 1);
+    s.set_exists(|_, _, _| false);
+    let limits = Limits {
+        max_alloc: 128 << 20,
+        max_threads: 1,
+        ..Limits::default()
+    };
+    let m = open_with(&s, &limits).unwrap().wide_grid();
+    let c = go();
+    // Room for one tile's parents, which the next tile reads too.
+    assert!(m.pools[Kind::ReconEdge as usize].max >= 12 * 9 * (48 << 10));
+    // The decode takes milliseconds, and seconds if it computes shared parents again: the cancel
+    // ends it after one.
+    let got = std::thread::scope(|sc| {
+        let h = sc.spawn(|| m.decode_region_rgba(0, Rect::new(0, 0, 1, 1), &mut [0; 4], 4, &c));
+        let t = std::time::Instant::now();
+        while !h.is_finished() && t.elapsed().as_secs() < 1 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        c.store(true, Ordering::Relaxed);
+        h.join().unwrap()
+    });
+    assert_eq!(got, Ok(()), "not finished in a second");
+    assert_eq!(
+        m.recon(1, 0, 0, 0, &c, &mut Held::default()).map(|_| ()),
+        Err(Error::Cancelled),
+        "missing tiles"
+    );
+}
+
+/// A tile's decode keeps the edges it computed: what other calls, or too small a cache, evict under
+/// it does not multiply the work at every level. It takes milliseconds; the cancel ends it after 20
+/// seconds.
+#[test]
+fn one_pixel_calls_do_not_depend_on_what_others_evict() {
+    let pixels = |m: &Image, calls: i64| {
+        let c = go();
+        let w = lv(m, 0).width as i64;
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..calls)
+                .map(|i| {
+                    let (c, x) = (&c, w * i / calls);
+                    sc.spawn(move || {
+                        let r = Rect::new(x, 0, x + 1, 1);
+                        m.decode_region_rgba(0, r, &mut [0; 4], 4, c)
+                    })
+                })
+                .collect();
+            let t = std::time::Instant::now();
+            while !hs.iter().all(|h| h.is_finished()) && t.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            c.store(true, Ordering::Relaxed);
+            for h in hs {
+                assert_eq!(h.join().unwrap(), Ok(()), "{calls} calls");
+            }
+        });
+    };
+    let mut s = const_spec(100, 8);
+    (s.levels, s.width, s.height) = (12, 1 << 24, 64);
+    s.set_exists(|_, _, _| false);
+    let limits = Limits {
+        max_alloc: 64 << 20,
+        max_threads: 1,
+        ..Limits::default()
+    };
+    // Distant columns share no parent below the top levels: 16 calls need more edges than the cache
+    // holds. Full tiles go at once, as under memory pressure, but the calls have no limit: together
+    // they may hold over 64 MiB, which is a `MemoryLimit`.
+    let mut m = open_with(&s, &limits).unwrap();
+    m.pools[Kind::Recon as usize].max = 1;
+    m.set_memory_limit(u64::MAX);
+    pixels(&m, 16);
+
+    // The worst the others can do: every entry is evicted on the next insert.
+    (s.width, s.height) = (1, 1);
+    let mut m = open_with(&s, &limits).unwrap().wide_grid();
+    for c in &mut m.pools {
+        c.max = 1;
+    }
+    pixels(&m, 1);
+}
+
+/// Idle cached coefficients never make another decode of the image or of a view fail.
+#[test]
+fn a_full_coefficient_cache_does_not_block_other_levels() {
+    let mut s = const_spec(100, 8);
+    (s.levels, s.width, s.height) = (2, 6000, 6000);
+    let m = open_with(&s, &with_threads(1)).unwrap();
+    let mut px = vec![0u8; 4 * 1500 * 1500];
+    let r = Rect::new(0, 0, 256, 256);
+
+    // The derived level fills the coefficient cache; level 0 needs the other caches.
+    m.set_memory_limit(32 << 20);
+    m.decode_region_rgba(2, Rect::new(0, 0, 1500, 1500), &mut px, 4 * 1500, &go())
+        .unwrap();
+    assert_eq!(m.decode_region_rgba(0, r, &mut px, 1024, &go()), Ok(()));
+
+    // The image's caches are full; a view has its own, on the same budget.
+    let v = m.wide_grid();
+    for limit in [48 << 20, 64 << 20] {
+        m.set_memory_limit(limit);
+        for y in 0..24 {
+            for x in 0..24 {
+                tile_rgba(&m, 0, x, y);
+            }
+        }
+        assert_eq!(
+            v.decode_region_rgba(0, r, &mut px, 1024, &go()),
+            Ok(()),
+            "view, limit {limit}"
+        );
+        assert_eq!(
+            m.decode_region_rgba(0, r, &mut px, 1024, &go()),
+            Ok(()),
+            "image, limit {limit}"
         );
     }
 }

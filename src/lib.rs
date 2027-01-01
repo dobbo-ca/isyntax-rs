@@ -37,7 +37,8 @@
 //!   and never touches a pool; 0 counts as 1. The output is the same for every value.
 //! - A region's tiles run on a [`ThreadPool`]: the one given to [`Image::with_pool`] always wins;
 //!   without one, the crate's lazy shared pool (built on the first call that has more than one
-//!   tile and `max_threads` above 1, at most `available_parallelism` threads).
+//!   tile and `max_threads` above 1, at most `available_parallelism` threads). A call made from a
+//!   worker of any rayon pool runs on that thread only.
 //! - Cancellation: every call that reads takes an `&AtomicBool`, polled between codeblocks and
 //!   tiles; setting it from any thread makes the call return [`Error::Cancelled`].
 #![deny(

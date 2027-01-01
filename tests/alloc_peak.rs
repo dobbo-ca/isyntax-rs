@@ -175,4 +175,83 @@ fn heap_peak_within_max_alloc() {
         }
         assert!(decoded > 0, "max_threads {max_threads}: nothing decoded");
     }
+    hostile_headers();
+}
+
+/// An open of `header`, which must fail, stays within `max_alloc`, error text included.
+/// Returns the error and the peak.
+fn refused_within(header: Vec<u8>, max_alloc: usize) -> (Error, usize) {
+    let n = header.len() as u64;
+    let limits = Limits {
+        max_alloc: max_alloc as u64,
+        ..Limits::default()
+    };
+    let no = AtomicBool::new(false);
+    let base = reset();
+    let e = Image::open(header, n, &limits, &no).err().unwrap();
+    let worst = peak_over(base);
+    assert!(
+        worst <= max_alloc + SLACK,
+        "peak {worst} over max_alloc {max_alloc}"
+    );
+    let len = e.to_string().len();
+    assert!(len <= 1024, "error of {len} bytes");
+    (e, worst)
+}
+
+/// Headers made to cost more than their charge.
+fn hostile_headers() {
+    // A processing instruction of invalid UTF-8, ignored or read as `<?xml`.
+    for target in ["x", "xml"] {
+        let mut f = format!("<?{target} ").into_bytes();
+        f.resize((8 << 20) - 64, 0xff);
+        f.extend(b"?><r/>\x04");
+        refused_within(f, 18 << 20);
+    }
+
+    // File text that an error quotes: one huge token, U+00AD being 2 bytes, 6 as `{:?}`.
+    let v = "\u{ad}".repeat(4 << 20);
+    let a = |g: u16, e: u16, v: &str| {
+        format!("<Attribute Group=\"0x{g:x}\" Element=\"0x{e:x}\">{v}</Attribute>")
+    };
+    let arr = |g, e, o: &str| {
+        a(
+            g,
+            e,
+            &format!("<Array><DataObject>{o}</DataObject></Array>"),
+        )
+    };
+    let header = |general: &str| {
+        let wsi = a(0x301D, 0x1004, "WSI") + &arr(0x301D, 0x2000, general);
+        format!("<r>{}</r>\u{4}", arr(0x301D, 0x1003, &wsi)).into_bytes()
+    };
+    let range = |v: &str| header(&arr(0x301D, 0x200A, &a(0x301D, 0x200B, v)));
+    // A bad integer, and a range of the wrong length.
+    refused_within(range(&v), 42 << 20);
+    refused_within(range(&"1 ".repeat(4 << 20)), 42 << 20);
+    // Plane names, as one word and as many. The many words stay under a growth of the header
+    // buffer, which would hide a copy of them. The parse charges more than that copy takes, so
+    // the peak has its own bound.
+    let words = "X ".repeat((4 << 20) - 512);
+    for (names, max_peak) in [(&v, 42 << 20), (&words, 18 << 20)] {
+        let planes = a(0x301D, 0x2005, "colour component") + &a(0x301D, 0x2008, names);
+        let (e, peak) = refused_within(header(&arr(0x301D, 0x2003, &planes)), 42 << 20);
+        assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
+        assert!(peak <= max_peak, "plane names: peak {peak}");
+    }
+    // The XML declaration, and a name that is not one.
+    let big = "a".repeat((8 << 20) - 64); // under a growth of the header buffer
+    for f in [
+        format!("<?xml encoding=\"{big}\"?><r/>\u{4}"),
+        format!("<?xml version=\"{big}\"?><r/>\u{4}"),
+        format!("<{big}\u{d7}/>\u{4}"),
+    ] {
+        let (e, _) = refused_within(f.into_bytes(), 18 << 20);
+        assert!(matches!(e, Error::Xml(_)), "{e:?}");
+    }
+
+    // The stack of open elements, just past a doubling of it.
+    let mut f = b"<x>".repeat((1 << 20) + 1);
+    f.push(4);
+    refused_within(f, 170 << 20);
 }

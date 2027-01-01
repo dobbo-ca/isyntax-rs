@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 pub(crate) const BLOCK_SIZE: i64 = 128;
 
 const MAX_CODEBLOCK: i64 = 1 << 24;
-const MAX_LEVELS: i64 = 16;
+pub(crate) const MAX_LEVELS: i64 = 16;
 /// Bytes charged per codeblock found: the entry, and its place in the tile index.
 const CODEBLOCK_COST: u64 = 48 + 160;
 
@@ -342,7 +342,11 @@ fn plane_names(d: &XObject) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(w);
+        out.push_str(xml::cut(w));
+        // Longer than any name that is accepted: the copy stays small whatever the file holds.
+        if out.len() > 64 {
+            break;
+        }
     }
     out
 }
@@ -354,7 +358,7 @@ fn ints(s: &str, keep: usize) -> Result<Vec<i64>, Error> {
     for v in s.split_whitespace() {
         let n = v
             .parse::<i64>()
-            .map_err(|_| hdr(format!("bad integer {v:?}")))?;
+            .map_err(|_| hdr(format!("bad integer {:?}", xml::cut(v))))?;
         if out.len() < keep {
             out.push(n);
         }
@@ -404,7 +408,7 @@ fn ranges(o: &XObject) -> Result<Vec<DimRange>, Error> {
         };
         let v = ints(&a.value, 4)?;
         if v.len() != 3 {
-            return Err(hdr(format!("dimension range {:?}", a.value)));
+            return Err(hdr(format!("dimension range {:?}", xml::cut(&a.value))));
         }
         let step = if v[1] == 0 { 1 } else { v[1] };
         out.push(DimRange {
@@ -447,7 +451,10 @@ impl Header {
                 // YCoCg, the default colour transform.
                 "" | "Y Co Cg" => {}
                 names => {
-                    return Err(Error::Unsupported(format!("plane names {names:?}")));
+                    return Err(Error::Unsupported(format!(
+                        "plane names {:?}",
+                        xml::cut(names)
+                    )));
                 }
             }
             let Some(a) = d.attr(0x301D, 0x2007) else {
@@ -480,8 +487,8 @@ impl Header {
         }
         self.levels = levels as usize;
         let pad = (3i64 << levels) - 3;
-        self.width = self.padded_w.wrapping_sub(2 * pad);
-        self.height = self.padded_h.wrapping_sub(2 * pad);
+        self.width = self.padded_w.saturating_sub(2 * pad);
+        self.height = self.padded_h.saturating_sub(2 * pad);
         if self.width <= 0 || self.height <= 0 || self.padded_w > 1 << 30 || self.padded_h > 1 << 30
         {
             return Err(hdr(format!("image {}x{}", self.width, self.height)));

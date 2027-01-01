@@ -64,6 +64,14 @@ enum Frame {
     Skip,
 }
 
+/// The start of a string from the file, at most 64 characters: what an error may quote.
+pub(crate) fn cut(s: &str) -> &str {
+    match s.char_indices().nth(64) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
 fn syn(msg: &str) -> Error {
     Error::Xml(msg.to_string())
 }
@@ -71,7 +79,8 @@ fn syn(msg: &str) -> Error {
 /// Parses the first element of `b` into an object, charging `acct` for what it keeps.
 pub(crate) fn parse(b: &[u8], acct: &mut Acct) -> Result<XObject, Error> {
     let mut p = Parser { b, i: 0 };
-    let mut stack: Vec<(Frame, &[u8])> = Vec::new();
+    // A real header stays within the first capacity; growth past it is charged.
+    let mut stack: Vec<(Frame, &[u8])> = Vec::with_capacity(64);
     loop {
         acct.tick()?;
         let Some(&c) = b.get(p.i) else {
@@ -133,6 +142,14 @@ pub(crate) fn parse(b: &[u8], acct: &mut Acct) -> Result<XObject, Error> {
                 };
                 if matches!(frame, Frame::Obj(_) | Frame::Attr(_)) && stack.len() >= MAX_DEPTH {
                     return Err(syn("exceeded max depth"));
+                }
+                if stack.len() == stack.capacity() {
+                    // The old buffer is live while the new one fills: charge the new one whole.
+                    let cap = stack.capacity().saturating_mul(2);
+                    acct.add(cap.saturating_mul(size_of::<(Frame, &[u8])>()) as u64)?;
+                    stack
+                        .try_reserve_exact(cap - stack.len())
+                        .map_err(|_| Error::OutOfMemory)?;
                 }
                 stack.push((frame, name.as_bytes()));
                 if empty && let Some(root) = pop(&mut stack) {
@@ -375,7 +392,7 @@ impl<'a> Parser<'a> {
         let b = self.b;
         let name = std::str::from_utf8(&b[start..self.i]).map_err(|_| syn("invalid XML name"))?;
         if !is_name(name) {
-            return Err(Error::Xml(format!("invalid XML name: {name}")));
+            return Err(Error::Xml(format!("invalid XML name: {}", cut(name))));
         }
         Ok(name)
     }
@@ -565,15 +582,18 @@ impl<'a> Parser<'a> {
         let Some(end) = rest.windows(2).position(|w| w == b"?>") else {
             return Err(syn("unexpected EOF"));
         };
-        let content = String::from_utf8_lossy(&rest[..end]).into_owned();
+        // Read as bytes, as Go does: a copy would not be charged.
+        let content = &rest[..end];
         self.i += end + 2;
         if target == "xml" {
-            let ver = proc_param("version", &content);
-            if !ver.is_empty() && ver != "1.0" {
+            let ver = proc_param("version", content);
+            if !ver.is_empty() && ver != b"1.0" {
+                let ver = String::from_utf8_lossy(&ver[..ver.len().min(64)]);
                 return Err(Error::Xml(format!("unsupported version: {ver}")));
             }
-            let enc = proc_param("encoding", &content);
-            if !enc.is_empty() && !enc.eq_ignore_ascii_case("utf-8") {
+            let enc = proc_param("encoding", content);
+            if !enc.is_empty() && !enc.eq_ignore_ascii_case(b"utf-8") {
+                let enc = String::from_utf8_lossy(&enc[..enc.len().min(64)]);
                 return Err(Error::Xml(format!("encoding {enc:?} declared")));
             }
         }
@@ -657,18 +677,17 @@ impl<'a> Parser<'a> {
 
 /// Go's `procInst`: the quoted value of `param=` in a processing instruction. Like Go it moves on
 /// to the next `param=` until one is followed by a quote.
-fn proc_param<'s>(param: &str, s: &'s str) -> &'s str {
+fn proc_param<'s>(param: &str, sb: &'s [u8]) -> &'s [u8] {
     let key = format!("{param}=");
-    let sb = s.as_bytes();
     let mut i = 0;
     let mut sep = 0u8;
     while i < sb.len() {
         let sub = &sb[i..];
         let Some(k) = sub.windows(key.len()).position(|w| w == key.as_bytes()) else {
-            return "";
+            return b"";
         };
         let Some(&c) = sub.get(key.len() + k) else {
-            return "";
+            return b"";
         };
         i += key.len() + k + 1;
         if c == b'\'' || c == b'"' {
@@ -677,12 +696,12 @@ fn proc_param<'s>(param: &str, s: &'s str) -> &'s str {
         }
     }
     if sep == 0 {
-        return "";
+        return b"";
     }
     let Some(j) = sb[i..].iter().position(|&c| c == sep) else {
-        return "";
+        return b"";
     };
-    s.get(i..i + j).unwrap_or("")
+    &sb[i..i + j]
 }
 
 #[cfg(test)]
@@ -838,11 +857,11 @@ mod tests {
 
     #[test]
     fn proc_params() {
-        assert_eq!(proc_param("version", "version=1 version=\"2.0\""), "2.0");
-        assert_eq!(proc_param("version", "version='1.0'"), "1.0");
-        assert_eq!(proc_param("version", "version="), "");
-        assert_eq!(proc_param("version", "version=\"x"), "");
-        assert_eq!(proc_param("version", "version=\u{E9}\"a\""), "");
+        assert_eq!(proc_param("version", b"version=1 version=\"2.0\""), b"2.0");
+        assert_eq!(proc_param("version", b"version='1.0'"), b"1.0");
+        assert_eq!(proc_param("version", b"version="), b"");
+        assert_eq!(proc_param("version", b"version=\"x"), b"");
+        assert_eq!(proc_param("version", "version=\u{E9}\"a\"".as_bytes()), b"");
     }
 
     #[test]

@@ -230,6 +230,13 @@ impl YCbCr {
 
 /// A source of bytes at an offset, as Go's `io.ReaderAt`. An `Image` reads codeblocks from it
 /// concurrently.
+///
+/// `read_at` runs while other threads may be waiting for the coefficients it is reading. It must
+/// not wait on rayon work (`par_iter`, `join`, `scope`, `install`) on the thread that called it,
+/// nor call back into a decode of the same image: either can deadlock until the decode is
+/// cancelled. A waiting rayon worker takes other jobs, which may be a decode that waits for the
+/// read under it. This holds with `max_threads` 1 too when the decode is called from a rayon
+/// worker. Do such work on threads that are not rayon's, for example with `std::thread::scope`.
 pub trait ReadAt: Send + Sync {
     /// Reads up to `buf.len()` bytes at `offset` and returns how many (0 at the end).
     ///

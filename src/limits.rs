@@ -35,7 +35,8 @@ pub struct Limits {
     /// never touches a pool; 0 counts as 1. The default is [`std::thread::available_parallelism`].
     /// [`Image::open`](crate::Image::open) stores it and the image's views inherit it. A region
     /// uses as many threads as it has tiles, and no more than the pool has plus the caller
-    /// ([`ThreadPool`](crate::ThreadPool)), so the output is the same for every value.
+    /// ([`ThreadPool`](crate::ThreadPool)), or one thread when the caller is a worker of a rayon
+    /// pool, so the output is the same for every value.
     pub max_threads: usize,
 }
 

@@ -47,7 +47,8 @@ max_alloc: 64 << 20, ..Limits::default() }` is a constrained call on the calling
   `Error::MemoryLimit` over it.
 - `max_pixels` (2^36), `max_header` (256 MiB): checked from the header, before any large allocation.
 - `max_threads` (default `available_parallelism`): `max_threads = 1` spawns no thread and touches no
-  pool; a pool passed with `Image::with_pool` always wins over the shared one.
+  pool; a pool passed with `Image::with_pool` always wins over the shared one. A call made from a
+  rayon worker thread runs on that thread only.
 
 ## Docs
 

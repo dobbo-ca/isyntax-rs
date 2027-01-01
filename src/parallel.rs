@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// [`Image::with_pool`](crate::Image::with_pool): each call on that image then runs its tiles on
 /// these threads. An image without one uses the crate's lazy shared pool, which starts on the
 /// first call with `max_threads` above 1 that has more than one tile, and never has more than
-/// [`std::thread::available_parallelism`] threads; a caller's pool always wins.
+/// [`std::thread::available_parallelism`] threads; a caller's pool always wins over the shared
+/// one. A call made from a worker of any rayon pool (inside a parallel iterator, `install` or
+/// `spawn`) runs on that thread only, on either pool.
 /// `Limits::max_threads` still caps the workers of one call, the calling thread included, and a
 /// call uses at most one more than the pool has threads. Clones share the threads, which stop
 /// when the last clone drops. A pool is not charged to `Limits::max_alloc`; its threads' stacks
@@ -119,7 +121,8 @@ pub(crate) fn panic_message(p: Box<dyn Any + Send>) -> String {
 
 /// Calls `f(i)` for every `i` in `0..n` on at most `threads` threads, the caller's included, from
 /// `pool` or else the shared pool: `min(threads, n, pool threads + 1)` workers. With one worker
-/// (`threads` 1, or one item) it runs on the caller and never starts the shared pool. After the
+/// (`threads` 1, one item, or a caller that is a rayon worker) it runs on the caller and never
+/// starts the shared pool. After the
 /// first error no new items start; `for_each` returns it once every worker has stopped. A panic
 /// in `f` is [`Error::Internal`].
 pub(crate) fn for_each<F>(
@@ -134,7 +137,9 @@ where
 {
     let want = threads.min(n).max(1);
     let pool = match pool {
-        _ if want < 2 => None,
+        // A rayon worker does not block in `in_place_scope` of another pool: it takes the next job
+        // of its own, which may be another decode that does the same, until the stack overflows.
+        _ if want < 2 || rayon::current_thread_index().is_some() => None,
         Some(p) => Some(p),
         None => shared_pool(),
     };
@@ -212,6 +217,31 @@ mod tests {
         assert_eq!(r, Err(Error::Cancelled));
 
         for_each(4, None, &g, 0, |_| Err(Error::Cancelled)).unwrap();
+    }
+
+    /// A caller that is a rayon worker would take its own next item while it waits for helpers,
+    /// one decode inside another until the stack overflows: it gets no helpers.
+    #[test]
+    fn for_each_does_not_nest_in_a_rayon_loop() {
+        use rayon::prelude::*;
+        thread_local!(static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        let g = Gauge::new();
+        let deepest = AtomicUsize::new(0);
+        let pool = ThreadPool::new(4).unwrap();
+        pool.0.install(|| {
+            (0..2000).into_par_iter().for_each(|_| {
+                let d = DEPTH.get() + 1;
+                DEPTH.set(d);
+                deepest.fetch_max(d, Ordering::Relaxed);
+                for_each(4, None, &g, 4, |_| {
+                    std::thread::sleep(std::time::Duration::from_micros(20));
+                    Ok(())
+                })
+                .unwrap();
+                DEPTH.set(d - 1);
+            });
+        });
+        assert_eq!(deepest.load(Ordering::Relaxed), 1);
     }
 
     #[test]
