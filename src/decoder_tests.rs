@@ -2260,8 +2260,13 @@ fn one_pixel_calls_do_not_depend_on_what_others_evict() {
         max_threads: 1,
         ..Limits::default()
     };
-    // Distant columns share no parent below the top levels.
-    pixels(&open_with(&s, &limits).unwrap(), 8);
+    // Distant columns share no parent below the top levels: 16 calls need more edges than the cache
+    // holds. Full tiles go at once, as under memory pressure, but the calls have no limit: together
+    // they may hold over 64 MiB, which is a `MemoryLimit`.
+    let mut m = open_with(&s, &limits).unwrap();
+    m.pools[Kind::Recon as usize].max = 1;
+    m.set_memory_limit(u64::MAX);
+    pixels(&m, 16);
 
     // The worst the others can do: every entry is evicted on the next insert.
     (s.width, s.height) = (1, 1);
