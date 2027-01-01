@@ -79,7 +79,8 @@ fn syn(msg: &str) -> Error {
 /// Parses the first element of `b` into an object, charging `acct` for what it keeps.
 pub(crate) fn parse(b: &[u8], acct: &mut Acct) -> Result<XObject, Error> {
     let mut p = Parser { b, i: 0 };
-    let mut stack: Vec<(Frame, &[u8])> = Vec::new();
+    // A real header stays within the first capacity; growth past it is charged.
+    let mut stack: Vec<(Frame, &[u8])> = Vec::with_capacity(64);
     loop {
         acct.tick()?;
         let Some(&c) = b.get(p.i) else {
@@ -141,6 +142,14 @@ pub(crate) fn parse(b: &[u8], acct: &mut Acct) -> Result<XObject, Error> {
                 };
                 if matches!(frame, Frame::Obj(_) | Frame::Attr(_)) && stack.len() >= MAX_DEPTH {
                     return Err(syn("exceeded max depth"));
+                }
+                if stack.len() == stack.capacity() {
+                    // The old buffer is live while the new one fills: charge the new one whole.
+                    let cap = stack.capacity().saturating_mul(2);
+                    acct.add(cap.saturating_mul(size_of::<(Frame, &[u8])>()) as u64)?;
+                    stack
+                        .try_reserve_exact(cap - stack.len())
+                        .map_err(|_| Error::OutOfMemory)?;
                 }
                 stack.push((frame, name.as_bytes()));
                 if empty && let Some(root) = pop(&mut stack) {

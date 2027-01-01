@@ -244,4 +244,9 @@ fn hostile_headers() {
         let e = refused_within(f.into_bytes(), 18 << 20);
         assert!(matches!(e, Error::Xml(_)), "{e:?}");
     }
+
+    // The stack of open elements, just past a doubling of it.
+    let mut f = b"<x>".repeat((1 << 20) + 1);
+    f.push(4);
+    refused_within(f, 170 << 20);
 }
