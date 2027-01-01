@@ -33,6 +33,10 @@ im.decode_region_rgba(0, r, &mut rgba, 4 * 1024, &cancel)?;
   tile in flight and the row-piece list of a region) and released when dropped, so the peak never passes it. The destination buffer is the
   caller's and is not charged; a pool's thread stacks are the pool's. There are no nested crates here.
   `Image::set_memory_limit` changes the limit afterwards, as Go's `SetMemoryLimit`.
+- The coefficient caches are shared by every call on the image, but no call depends on what they
+  keep: a tile's decode holds the edges of the parent tiles it has used (at most 9 per level, 48 KiB
+  each, charged) until it has read them all. Calls that evict each other's entries compute some tiles
+  again, a number bounded by the square of the level count per tile, not exponential in it.
 - A YCbCr region decode (`decode_region_ycbcr`) also charges a `4 * dx * dy` byte RGBA buffer for
   the whole region plus its chroma rows; it is `Error::AllocLimit` when that alone is over
   `max_alloc`, and `Error::MemoryLimit` (not transient) when it and a tile's scratch together are,

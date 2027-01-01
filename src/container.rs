@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 pub(crate) const BLOCK_SIZE: i64 = 128;
 
 const MAX_CODEBLOCK: i64 = 1 << 24;
-const MAX_LEVELS: i64 = 16;
+pub(crate) const MAX_LEVELS: i64 = 16;
 /// Bytes charged per codeblock found: the entry, and its place in the tile index.
 const CODEBLOCK_COST: u64 = 48 + 160;
 

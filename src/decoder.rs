@@ -74,8 +74,8 @@ fn default_cache_total(grid_w: i64, limit: u64) -> u64 {
 }
 
 /// `total` split by `POOL_SHARE`. A small share of edges of the recon tiles is raised to 9 entries
-/// per level, what one tile's recursion needs: with fewer, it computes the shared parents again at
-/// every level, which is exponential in `levels`.
+/// per level, what one tile's recursion needs: with fewer, the next tile computes them again (one
+/// tile's own recursion keeps them in [`Held`]).
 fn new_pools(total: u64, levels: usize) -> [Cache; 4] {
     let floor = (levels * 9 * 12 * EDGE_LEN * size_of::<i16>()) as u64;
     std::array::from_fn(|k| {
@@ -651,7 +651,7 @@ impl Image {
             return Ok(());
         }
         if level > 0 {
-            let rec = self.recon(level, x, y, self.out, cancel)?;
+            let rec = self.recon(level, x, y, self.out, cancel, &mut Held::default())?;
             // An output, not a centre.
             self.pools[Kind::Recon as usize].demote(&key(self.out, level, x, y));
             for r in 0..TS {
@@ -664,7 +664,7 @@ impl Image {
             }
             return Ok(());
         }
-        let d = self.gather(0, x, y, self.out, cancel)?;
+        let d = self.gather(0, x, y, self.out, cancel, &mut Held::default())?;
         let mut sc = self.get_scratch()?;
         self.transform(&d, &mut sc, self.out);
         for r in 0..TS {
@@ -856,6 +856,7 @@ impl Image {
         y: i64,
         v: u8,
         cancel: &AtomicBool,
+        held: &mut Held,
     ) -> Result<Arc<Buf>, Error> {
         self.pools[Kind::Recon as usize].get(
             key(v, s, x, y),
@@ -863,7 +864,7 @@ impl Image {
             cancel,
             &|n| self.reserve(n),
             |data| {
-                let d = self.gather(s, x, y, v, cancel)?;
+                let d = self.gather(s, x, y, v, cancel, held)?;
                 let mut sc = self.get_scratch()?;
                 self.transform(&d, &mut sc, v);
                 for (c, idwt) in sc.idwt.iter().enumerate() {
@@ -901,7 +902,8 @@ impl Image {
         )
     }
 
-    /// The margins of `recon`'s quadrants, colour-major.
+    /// The margins of `recon`'s quadrants, colour-major, kept in `held` for the rest of the tile's
+    /// decode.
     pub(crate) fn recon_edge(
         &self,
         s: usize,
@@ -909,14 +911,20 @@ impl Image {
         y: i64,
         v: u8,
         cancel: &AtomicBool,
+        held: &mut Held,
     ) -> Result<Arc<Buf>, Error> {
-        self.pools[Kind::ReconEdge as usize].get(
-            key(v, s, x, y),
+        let k = key(v, s, x, y);
+        let i = (y % 3 * 3 + x % 3) as usize;
+        if let Some((_, e)) = held.0[s][i].as_ref().filter(|(h, _)| *h == k) {
+            return Ok(e.clone());
+        }
+        let e = self.pools[Kind::ReconEdge as usize].get(
+            k,
             12 * EDGE_LEN,
             cancel,
             &|n| self.reserve(n),
             |e| {
-                let rec = self.recon(s, x, y, v, cancel)?;
+                let rec = self.recon(s, x, y, v, cancel, held)?;
                 for b in 0..12 {
                     let q = b % 4;
                     put_edge(
@@ -927,11 +935,21 @@ impl Image {
                 }
                 Ok(())
             },
-        )
+        )?;
+        held.0[s][i] = Some((k, e.clone()));
+        Ok(e)
     }
 
     /// What tile `(s, x, y)` reads: the full centre and the neighbours' edges.
-    fn gather(&self, s: usize, x: i64, y: i64, v: u8, cancel: &AtomicBool) -> Result<Deps, Error> {
+    fn gather(
+        &self,
+        s: usize,
+        x: i64,
+        y: i64,
+        v: u8,
+        cancel: &AtomicBool,
+        held: &mut Held,
+    ) -> Result<Deps, Error> {
         // A missing tile reads no codeblock, so this is the only poll of such a recursion.
         check_cancel(cancel)?;
         let mut d = Deps::default();
@@ -946,7 +964,7 @@ impl Image {
             if real {
                 let cf = if i == 4 {
                     let cf = self.coef(s, nx, ny, cancel)?;
-                    self.retire(Kind::Coef, key(0, s, nx, ny), 1, cancel)?;
+                    self.retire(Kind::Coef, key(0, s, nx, ny), 1, cancel, held)?;
                     cf
                 } else {
                     self.coef_edge(s, nx, ny, cancel)?
@@ -971,15 +989,15 @@ impl Image {
                 continue;
             }
             if i == 4 {
-                let rec = self.recon(s + 1, px, py, pv, cancel)?;
+                let rec = self.recon(s + 1, px, py, pv, cancel, held)?;
                 let n = (2i64.min((self.h.grid_w >> s) - px * 2)
                     * 2i64.min((self.h.grid_h >> s) - py * 2)) as i32;
-                self.retire(Kind::Recon, key(pv, s + 1, px, py), n, cancel)?;
+                self.retire(Kind::Recon, key(pv, s + 1, px, py), n, cancel, held)?;
                 let off = (ny % 2) as usize * BS * TS + (nx % 2) as usize * BS;
                 d.ll[i] = LlSrc::of(&rec, 0, PLANE, off, TS);
                 continue;
             }
-            let e = self.recon_edge(s + 1, px, py, pv, cancel)?;
+            let e = self.recon_edge(s + 1, px, py, pv, cancel, held)?;
             let off = ((ny % 2) * 2 + nx % 2) as usize * EDGE_LEN;
             d.ll[i] = LlSrc::of(&e, 0, 4 * EDGE_LEN, off, 0);
         }
@@ -987,7 +1005,14 @@ impl Image {
     }
 
     /// After the `n`th centre use of an entry, keeps its edge and evicts the full entry first.
-    fn retire(&self, kind: Kind, k: Key, n: i32, cancel: &AtomicBool) -> Result<(), Error> {
+    fn retire(
+        &self,
+        kind: Kind,
+        k: Key,
+        n: i32,
+        cancel: &AtomicBool,
+        held: &mut Held,
+    ) -> Result<(), Error> {
         let pool = &self.pools[kind as usize];
         if !pool.used(&k, n) {
             return Ok(());
@@ -995,7 +1020,7 @@ impl Image {
         let (s, x, y) = (k.s as usize, i64::from(k.x), i64::from(k.y));
         match kind {
             Kind::Coef => drop(self.coef_edge(s, x, y, cancel)?),
-            Kind::Recon => drop(self.recon_edge(s, x, y, k.v, cancel)?),
+            Kind::Recon => drop(self.recon_edge(s, x, y, k.v, cancel, held)?),
             _ => {}
         }
         pool.demote(&k);
@@ -1035,6 +1060,15 @@ impl Image {
         }
     }
 }
+
+/// The edges of the recon tiles that one tile's decode has used, by scale and by `(x % 3, y % 3)`:
+/// its recursion reads at most 3x3 tiles of a scale. They stay charged while it holds them, and it
+/// computes each at most once, whatever other calls evict from the shared cache. Without them every
+/// scale could compute its shared parents again, which is exponential in the levels.
+#[derive(Default)]
+pub(crate) struct Held([[HeldEdge; 9]; container::MAX_LEVELS as usize]);
+
+type HeldEdge = Option<(Key, Arc<Buf>)>;
 
 /// An unfinished tile's inputs: the full centre, the neighbours' edges.
 #[derive(Default)]

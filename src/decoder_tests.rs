@@ -4,7 +4,9 @@
 use crate::budget::{Acct, Charge, lock};
 use crate::cache::{Cache, Key};
 use crate::container::{Block, Header, Tile, TileKey};
-use crate::decoder::{AREA, BS, Image, Kind, READ_BYTES, SCRATCH_BYTES, TS, occupancy_envelopes};
+use crate::decoder::{
+    AREA, BS, Held, Image, Kind, READ_BYTES, SCRATCH_BYTES, TS, occupancy_envelopes,
+};
 use crate::dsp::rgb_to_ycbcr;
 use crate::fixture::{self, FileSpec};
 use crate::testutil::Rng;
@@ -2187,8 +2189,8 @@ fn size_that_wraps_is_refused() {
     }
 }
 
-/// A small limit leaves the edge cache too small to keep the parents, and each level then costs
-/// several times the one above it. Missing tiles read no codeblock, so `gather` polls `cancel`.
+/// Under a small limit, a level must not cost several times the one above it. Missing tiles read no
+/// codeblock, so `gather` polls `cancel`.
 #[test]
 fn one_pixel_under_a_small_limit_is_quick_and_cancellable() {
     let mut s = const_spec(100, 8);
@@ -2201,7 +2203,10 @@ fn one_pixel_under_a_small_limit_is_quick_and_cancellable() {
     };
     let m = open_with(&s, &limits).unwrap().wide_grid();
     let c = go();
-    // The decode takes milliseconds, and seconds without the floor: the cancel ends it after one.
+    // Room for one tile's parents, which the next tile reads too.
+    assert!(m.pools[Kind::ReconEdge as usize].max >= 12 * 9 * (48 << 10));
+    // The decode takes milliseconds, and seconds if it computes shared parents again: the cancel
+    // ends it after one.
     let got = std::thread::scope(|sc| {
         let h = sc.spawn(|| m.decode_region_rgba(0, Rect::new(0, 0, 1, 1), &mut [0; 4], 4, &c));
         let t = std::time::Instant::now();
@@ -2213,10 +2218,58 @@ fn one_pixel_under_a_small_limit_is_quick_and_cancellable() {
     });
     assert_eq!(got, Ok(()), "not finished in a second");
     assert_eq!(
-        m.recon(1, 0, 0, 0, &c).map(|_| ()),
+        m.recon(1, 0, 0, 0, &c, &mut Held::default()).map(|_| ()),
         Err(Error::Cancelled),
         "missing tiles"
     );
+}
+
+/// A tile's decode keeps the edges it computed: what other calls, or too small a cache, evict under
+/// it does not multiply the work at every level. It takes milliseconds; the cancel ends it after 20
+/// seconds.
+#[test]
+fn one_pixel_calls_do_not_depend_on_what_others_evict() {
+    let pixels = |m: &Image, calls: i64| {
+        let c = go();
+        let w = lv(m, 0).width as i64;
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..calls)
+                .map(|i| {
+                    let (c, x) = (&c, w * i / calls);
+                    sc.spawn(move || {
+                        let r = Rect::new(x, 0, x + 1, 1);
+                        m.decode_region_rgba(0, r, &mut [0; 4], 4, c)
+                    })
+                })
+                .collect();
+            let t = std::time::Instant::now();
+            while !hs.iter().all(|h| h.is_finished()) && t.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            c.store(true, Ordering::Relaxed);
+            for h in hs {
+                assert_eq!(h.join().unwrap(), Ok(()), "{calls} calls");
+            }
+        });
+    };
+    let mut s = const_spec(100, 8);
+    (s.levels, s.width, s.height) = (12, 1 << 24, 64);
+    s.set_exists(|_, _, _| false);
+    let limits = Limits {
+        max_alloc: 64 << 20,
+        max_threads: 1,
+        ..Limits::default()
+    };
+    // Distant columns share no parent below the top levels.
+    pixels(&open_with(&s, &limits).unwrap(), 8);
+
+    // The worst the others can do: every entry is evicted on the next insert.
+    (s.width, s.height) = (1, 1);
+    let mut m = open_with(&s, &limits).unwrap().wide_grid();
+    for c in &mut m.pools {
+        c.max = 1;
+    }
+    pixels(&m, 1);
 }
 
 /// Idle cached coefficients never make another decode of the image or of a view fail.
