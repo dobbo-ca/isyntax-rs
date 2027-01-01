@@ -1387,7 +1387,8 @@ fn wide_grid() {
     let (ms, refs) = (sdk(&m), sdk(&reference));
     for (m, reference) in [(&m, &reference), (&ms, &refs)] {
         let v = m.wide_grid();
-        for k in 0..4 {
+        // Pool 3, the recon edges, has a floor by level count.
+        for k in 0..3 {
             assert!(v.pools[k].max <= m.pools[k].max / 8, "pool {k}");
         }
         for level in 0..=v.h.levels {
@@ -2178,4 +2179,34 @@ fn size_that_wraps_is_refused() {
         let r = Image::open(file, n, &limits, &go()).map(|m| m.level(0));
         assert!(matches!(r, Err(Error::Header(_))), "{x} / {y}: {r:?}");
     }
+}
+
+/// A small limit leaves the edge cache too small to keep the parents, and each level then costs
+/// several times the one above it. Missing tiles read no codeblock, so `gather` polls `cancel`.
+#[test]
+fn one_pixel_under_a_small_limit_is_quick_and_cancellable() {
+    let mut s = const_spec(100, 8);
+    (s.levels, s.width, s.height) = (12, 1, 1);
+    s.set_exists(|_, _, _| false);
+    let limits = Limits {
+        max_alloc: 128 << 20,
+        max_threads: 1,
+        ..Limits::default()
+    };
+    let m = open_with(&s, &limits).unwrap().wide_grid();
+    let c = go();
+    let late = std::thread::scope(|sc| {
+        let h = sc.spawn(|| m.decode_region_rgba(0, Rect::new(0, 0, 1, 1), &mut [0; 4], 4, &c));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        c.store(true, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let _ = h.join().unwrap();
+        t.elapsed()
+    });
+    assert!(late.as_millis() < 500, "returned {late:?} after the cancel");
+    assert_eq!(
+        m.recon(1, 0, 0, 0, &c).map(|_| ()),
+        Err(Error::Cancelled),
+        "missing tiles"
+    );
 }

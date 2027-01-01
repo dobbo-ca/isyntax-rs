@@ -73,9 +73,17 @@ fn default_cache_total(grid_w: i64, limit: u64) -> u64 {
     n.min(limit / 2)
 }
 
-fn new_pools(total: u64, budget: &Arc<Budget>) -> [Cache; 4] {
+/// `total` split by `POOL_SHARE`. A small share of edges of the recon tiles is raised to 9 entries
+/// per level, what one tile's recursion needs: with fewer, it computes the shared parents again at
+/// every level, which is exponential in `levels`.
+fn new_pools(total: u64, levels: usize, budget: &Arc<Budget>) -> [Cache; 4] {
+    let floor = (levels * 9 * 12 * EDGE_LEN * size_of::<i16>()) as u64;
     std::array::from_fn(|k| {
-        let mut c = Cache::new(total * POOL_SHARE[k] / 64, budget.clone());
+        let mut max = total * POOL_SHARE[k] / 64;
+        if k == Kind::ReconEdge as usize {
+            max = max.max(floor);
+        }
+        let mut c = Cache::new(max, budget.clone());
         c.kind = k;
         c
     })
@@ -274,7 +282,7 @@ impl Image {
             version: if h.compressor == 19 { 2 } else { 1 },
             shift: u32::from(h.bits_stored == 9),
             planes: h.rgb,
-            pools: new_pools(total, &budget),
+            pools: new_pools(total, h.levels, &budget),
             scratch: Mutex::new(Vec::new()),
             tt: None,
             out: 0,
@@ -331,7 +339,7 @@ impl Image {
 
     /// A view of this image with its own caches, `total` bytes in all.
     fn view(&self, h: Arc<Header>, total: u64) -> Image {
-        let mut pools = new_pools(total, &self.budget);
+        let mut pools = new_pools(total, h.levels, &self.budget);
         let mut scratch = Vec::new();
         if let Some(d) = &self.dec {
             for c in &mut pools {
@@ -385,7 +393,8 @@ impl Image {
     /// zero detail, the parent's LL, zero LL at the top scale, where `self`'s tile decodes are
     /// white. The Philips SDK display filters read these pixels past the grid. Every other pixel
     /// decodes as in `self`, and the view's [`Image::level`] reports the wider grid. The view has
-    /// its own caches, an eighth of `self`'s size, charged to the same `max_alloc`; it inherits
+    /// its own caches, an eighth of `self`'s size (the edges of its recon tiles may hold more, as
+    /// those of `self` do under a small limit), charged to the same `max_alloc`; it inherits
     /// `max_threads` and the pool. It cannot fail.
     pub fn wide_grid(&self) -> Image {
         let mut h = (*self.h).clone();
@@ -854,6 +863,8 @@ impl Image {
 
     /// What tile `(s, x, y)` reads: the full centre and the neighbours' edges.
     fn gather(&self, s: usize, x: i64, y: i64, v: u8, cancel: &AtomicBool) -> Result<Deps, Error> {
+        // A missing tile reads no codeblock, so this is the only poll of such a recursion.
+        check_cancel(cancel)?;
         let mut d = Deps::default();
         let top = self.h.levels - 1;
         let pv = parent_variant(v);
