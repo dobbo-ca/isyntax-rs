@@ -179,7 +179,8 @@ fn heap_peak_within_max_alloc() {
 }
 
 /// An open of `header`, which must fail, stays within `max_alloc`, error text included.
-fn refused_within(header: Vec<u8>, max_alloc: usize) -> Error {
+/// Returns the error and the peak.
+fn refused_within(header: Vec<u8>, max_alloc: usize) -> (Error, usize) {
     let n = header.len() as u64;
     let limits = Limits {
         max_alloc: max_alloc as u64,
@@ -195,7 +196,7 @@ fn refused_within(header: Vec<u8>, max_alloc: usize) -> Error {
     );
     let len = e.to_string().len();
     assert!(len <= 1024, "error of {len} bytes");
-    e
+    (e, worst)
 }
 
 /// Headers made to cost more than their charge.
@@ -228,11 +229,15 @@ fn hostile_headers() {
     // A bad integer, and a range of the wrong length.
     refused_within(range(&v), 42 << 20);
     refused_within(range(&"1 ".repeat(4 << 20)), 42 << 20);
-    // Plane names, as one word and as many.
-    for names in [&v, &"X ".repeat(4 << 20)] {
+    // Plane names, as one word and as many. The many words stay under a growth of the header
+    // buffer, which would hide a copy of them. The parse charges more than that copy takes, so
+    // the peak has its own bound.
+    let words = "X ".repeat((4 << 20) - 512);
+    for (names, max_peak) in [(&v, 42 << 20), (&words, 18 << 20)] {
         let planes = a(0x301D, 0x2005, "colour component") + &a(0x301D, 0x2008, names);
-        let e = refused_within(header(&arr(0x301D, 0x2003, &planes)), 42 << 20);
+        let (e, peak) = refused_within(header(&arr(0x301D, 0x2003, &planes)), 42 << 20);
         assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
+        assert!(peak <= max_peak, "plane names: peak {peak}");
     }
     // The XML declaration, and a name that is not one.
     let big = "a".repeat((8 << 20) - 64); // under a growth of the header buffer
@@ -241,7 +246,7 @@ fn hostile_headers() {
         format!("<?xml version=\"{big}\"?><r/>\u{4}"),
         format!("<{big}\u{d7}/>\u{4}"),
     ] {
-        let e = refused_within(f.into_bytes(), 18 << 20);
+        let (e, _) = refused_within(f.into_bytes(), 18 << 20);
         assert!(matches!(e, Error::Xml(_)), "{e:?}");
     }
 
