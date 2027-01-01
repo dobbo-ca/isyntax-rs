@@ -64,6 +64,14 @@ enum Frame {
     Skip,
 }
 
+/// The start of a string from the file, at most 64 characters: what an error may quote.
+pub(crate) fn cut(s: &str) -> &str {
+    match s.char_indices().nth(64) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
 fn syn(msg: &str) -> Error {
     Error::Xml(msg.to_string())
 }
@@ -375,7 +383,7 @@ impl<'a> Parser<'a> {
         let b = self.b;
         let name = std::str::from_utf8(&b[start..self.i]).map_err(|_| syn("invalid XML name"))?;
         if !is_name(name) {
-            return Err(Error::Xml(format!("invalid XML name: {name}")));
+            return Err(Error::Xml(format!("invalid XML name: {}", cut(name))));
         }
         Ok(name)
     }
@@ -571,12 +579,12 @@ impl<'a> Parser<'a> {
         if target == "xml" {
             let ver = proc_param("version", content);
             if !ver.is_empty() && ver != b"1.0" {
-                let ver = String::from_utf8_lossy(ver);
+                let ver = String::from_utf8_lossy(&ver[..ver.len().min(64)]);
                 return Err(Error::Xml(format!("unsupported version: {ver}")));
             }
             let enc = proc_param("encoding", content);
             if !enc.is_empty() && !enc.eq_ignore_ascii_case(b"utf-8") {
-                let enc = String::from_utf8_lossy(enc);
+                let enc = String::from_utf8_lossy(&enc[..enc.len().min(64)]);
                 return Err(Error::Xml(format!("encoding {enc:?} declared")));
             }
         }
