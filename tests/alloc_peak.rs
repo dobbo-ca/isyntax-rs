@@ -175,4 +175,36 @@ fn heap_peak_within_max_alloc() {
         }
         assert!(decoded > 0, "max_threads {max_threads}: nothing decoded");
     }
+    hostile_headers();
+}
+
+/// An open of `header`, which must fail, stays within `max_alloc`, error text included.
+fn refused_within(header: Vec<u8>, max_alloc: usize) -> Error {
+    let n = header.len() as u64;
+    let limits = Limits {
+        max_alloc: max_alloc as u64,
+        ..Limits::default()
+    };
+    let no = AtomicBool::new(false);
+    let base = reset();
+    let e = Image::open(header, n, &limits, &no).err().unwrap();
+    let worst = peak_over(base);
+    assert!(
+        worst <= max_alloc + SLACK,
+        "peak {worst} over max_alloc {max_alloc}"
+    );
+    let len = e.to_string().len();
+    assert!(len <= 1024, "error of {len} bytes");
+    e
+}
+
+/// Headers made to cost more than their charge.
+fn hostile_headers() {
+    // A processing instruction of invalid UTF-8, ignored or read as `<?xml`.
+    for target in ["x", "xml"] {
+        let mut f = format!("<?{target} ").into_bytes();
+        f.resize((8 << 20) - 64, 0xff);
+        f.extend(b"?><r/>\x04");
+        refused_within(f, 18 << 20);
+    }
 }
