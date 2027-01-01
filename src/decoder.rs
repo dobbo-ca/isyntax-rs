@@ -300,9 +300,11 @@ impl Image {
     }
 
     /// This image with `pool` as the threads of its calls (and its views'), in place of the
-    /// crate's shared pool: a caller's pool always wins. `Limits::max_threads` still caps the
-    /// workers of a call, the calling thread included, and a call uses at most one more than the
-    /// pool has threads. The pool is not charged to `max_alloc`. It cannot fail.
+    /// crate's shared pool: a caller's pool always wins over the shared one.
+    /// `Limits::max_threads` still caps the workers of a call, the calling thread included, and a
+    /// call uses at most one more than the pool has threads. A call made from a worker of any
+    /// rayon pool, this one included, runs on that thread only. The pool is not charged to
+    /// `max_alloc`. It cannot fail.
     #[must_use]
     pub fn with_pool(mut self, pool: ThreadPool) -> Image {
         self.pool = Some(pool);

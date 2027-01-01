@@ -10,6 +10,11 @@
   shared pool, a `OnceLock` built on the first such call, with `available_parallelism` threads at most
   and no other state. Each call takes at most `max_threads` workers from either pool, the caller
   included, and never more than the pool's threads plus the caller.
+- A call made from a worker thread of any rayon pool (inside a parallel iterator, `ThreadPool::install`
+  or `spawn`, the caller's or this crate's) runs on that thread only, with or without `with_pool`.
+  Waiting for helpers there would make the worker take its next job, often another decode, on top of
+  the one waiting, until the stack overflows. A loop over many tiles or regions is parallel already;
+  to split one large region over threads, call it from a thread that is not a rayon worker.
 - A `Decoder` is a cheap handle (clones share one store behind a mutex, locked for a push or a pop per
   buffer), so workers can share one or hold one each. With `max_threads = 1` and a warm `Decoder` a
   call allocates nothing. With more threads a region still allocates its list of row pieces and the
